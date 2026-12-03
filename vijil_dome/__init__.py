@@ -34,6 +34,8 @@ def __getattr__(name: str):
         "ControlError": ("vijil_dome.controls.errors", "ControlError"),
         "ControlViolationError": ("vijil_dome.controls.errors", "ControlViolationError"),
         "ControlSteerError": ("vijil_dome.controls.errors", "ControlSteerError"),
+        # Console config loading
+        "PolicyResolutionError": ("vijil_dome.utils.policy_resolution_loader", "PolicyResolutionError"),
         # Telemetry
         "setup_vijil_telemetry": ("vijil_dome.integrations.vijil.telemetry_setup", "setup_vijil_telemetry"),
         # Adapter registry
@@ -67,6 +69,8 @@ __all__ = [
     "ControlError",
     "ControlViolationError",
     "ControlSteerError",
+    # Console config loading
+    "PolicyResolutionError",
     # Telemetry
     "setup_vijil_telemetry",
     # Adapter registry

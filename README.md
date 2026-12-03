@@ -258,6 +258,29 @@ dome = Dome(config)
 
 Dome includes 20+ prebuilt detectors. See the [Detector Reference](vijil_dome/detectors/DETECTOR_INFO.md) for the full list.
 
+### From Console
+
+`create_from_api` loads an agent's config as last Applied on the Protect tab:
+
+```python
+from vijil_dome import VijilDome
+
+dome = VijilDome.create_from_api(client_id, client_secret, agent_id=agent_id, team_id=team_id)
+```
+
+`create_from_policy_resolution` loads the Policies assigned to an org and, optionally, a person, device and agent (Identify ids, passed through as given):
+
+```python
+dome = VijilDome.create_from_policy_resolution(
+    client_id, client_secret, team_id,
+    agent_id=agent_id, person_id=person_id, device_id=device_id,
+)
+if dome.config_has_changed():
+    ...  # rebuild
+```
+
+Both take a team API key (Console → Profile → API Keys) and cache for `cache_ttl_seconds` (default 300). On a network error, 5xx or malformed response, the last cached config for that context is used. A rejection (401, 403, 404, 409, 422), or a failure with nothing cached, raises `PolicyResolutionError` (`kind` e.g. `conflict`, `code` e.g. `rule_conflict`). `config_has_changed()` always fetches live and raises when Console can't resolve, so an outage never reads as "unchanged".
+
 
 ## Framework integrations
 
