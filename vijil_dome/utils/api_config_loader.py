@@ -32,10 +32,12 @@ the config's own ``id`` (set by Console on every write) -- cheaper than a
 full diff, same idea as ``config_has_changed``'s S3 fast path.
 """
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -148,10 +150,15 @@ def _read_cache(path: Path, ttl_seconds: Optional[float] = None) -> Optional[Dic
 
 def _write_json(path: Path, data: Dict[str, Any]) -> None:
     # Atomic, so a crash never leaves a truncated cache that reads as "no cache".
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _fetch_active_config(

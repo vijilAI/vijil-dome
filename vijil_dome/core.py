@@ -331,11 +331,13 @@ class VijilDome:
 
         Resolves *team_id*'s Policies plus any given person, device and agent
         (Identify ids, passed through as given). Separate from
-        :meth:`create_from_api`; the two are never merged. If Console can't
-        resolve, the last config cached for the context is used, however stale.
+        :meth:`create_from_api`; the two are never merged. On a network error,
+        5xx or malformed response, the last config cached for the context is
+        used, however stale.
 
         Raises:
-            PolicyResolutionError: Console couldn't resolve and nothing is cached.
+            PolicyResolutionError: Console rejected the request (401, 403, 404,
+                409, 422), or failed with nothing cached.
         """
         from vijil_dome.utils.policy_resolution_loader import (
             load_dome_config_from_resolution,
@@ -422,7 +424,6 @@ class VijilDome:
                 client_id=self._api_client_id,  # type: ignore[arg-type]
                 client_secret=self._api_client_secret,  # type: ignore[arg-type]
                 team_id=self._api_team_id,  # type: ignore[arg-type]
-                cache_dir=self._api_cache_dir,
                 **self._resolution_ids,
             )
 

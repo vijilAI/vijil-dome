@@ -104,6 +104,8 @@ class FakeConsole:
     def __call__(self, url, **kwargs):
         if url.endswith("/v1/auth/token"):
             self.token_calls += 1
+            if isinstance(self.token_response, Exception):
+                raise self.token_response
             if self.token_response is not None:
                 return self.token_response
             return _mock_response(200, {"access_token": f"jwt-{self.token_calls}", "expires_in": 3600})
@@ -135,10 +137,8 @@ def _load(tmp_path, **kwargs):
     return load_dome_config_from_resolution(**params)
 
 
-def _has_changed(local, tmp_path, **kwargs):
-    return resolved_config_has_changed(
-        local, BASE_URL, CLIENT_ID, CLIENT_SECRET, TEAM_ID, cache_dir=str(tmp_path), **kwargs
-    )
+def _has_changed(local, **kwargs):
+    return resolved_config_has_changed(local, BASE_URL, CLIENT_ID, CLIENT_SECRET, TEAM_ID, **kwargs)
 
 
 # Request shape
@@ -168,6 +168,16 @@ def test_full_context_passes_ids_through(console, tmp_path):
         "person_id": PERSON_ID,
         "device_id": DEVICE_ID,
     }
+
+
+def test_empty_id_is_sent_not_dropped(console, tmp_path):
+    console.resolve_responses = [_mock_response(422, {"detail": "agent_id: too short"})]
+
+    with pytest.raises(PolicyResolutionError) as exc_info:
+        _load(tmp_path, agent_id="")
+
+    assert console.resolve_calls[0]["json"] == {"agent_id": ""}
+    assert exc_info.value.kind == "invalid_request"
 
 
 def test_id_is_hash_of_config_body(console, tmp_path):
@@ -204,6 +214,9 @@ def test_empty_config_body_is_valid(console, tmp_path):
         _mock_response(200, {"config_body": {"controls": {"not": "a list"}}}),
         _mock_response(200, ["not", "an", "object"]),
         _mock_response(200, text="<html>"),
+        _ok({"controls": [{}]}),
+        _ok({"controls": [{**POLICY_CONTROL, "action": {"decision": "explode"}}]}),
+        _ok({"controls": ["not a control"]}),
     ],
 )
 def test_malformed_response_refused(console, response, tmp_path):
@@ -237,7 +250,13 @@ def test_odd_provenance_does_not_break_load(console, tmp_path):
         (404, "Resource not found: person_id: person-123", "not_found", "person_id"),
         (409, "Resource conflict: rule_conflict: r1 in p1 and p2", "conflict", "rule_conflict"),
         (409, "Resource conflict: directory_not_configured: no directory", "conflict", "directory_not_configured"),
+        (409, "Resource conflict: rule_conflict", "conflict", "rule_conflict"),
         (500, "policy_compile_failed: p1", "compile_failed", None),
+        (403, "Forbidden", "permission_denied", None),
+        (404, "Not Found", "not_found", None),
+        (409, "Conflict", "conflict", None),
+        (400, "Bad Request", "invalid_request", None),
+        (503, "Service Unavailable", "unavailable", None),
         (422, [{"loc": ["body", "agnet_id"], "msg": "extra fields not permitted"}], "invalid_request", None),
     ],
 )
@@ -291,21 +310,24 @@ def test_401_twice_raises_auth(console, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "token_response",
+    "token_response, kind",
     [
-        _mock_response(401, {"detail": "invalid credentials"}),
-        _mock_response(200, {"token_type": "bearer"}),
-        _mock_response(200, {"access_token": "jwt", "expires_in": "soon"}),
+        (_mock_response(401, {"detail": "invalid credentials"}), "auth"),
+        (_mock_response(403, {"detail": "forbidden"}), "auth"),
+        (_mock_response(503, {"detail": "down"}), "unavailable"),
+        (httpx.ConnectError("refused"), "unavailable"),
+        (_mock_response(200, {"token_type": "bearer"}), "malformed"),
+        (_mock_response(200, {"access_token": "jwt", "expires_in": "soon"}), "malformed"),
     ],
 )
-def test_token_exchange_failure_without_cache_raises_auth(console, token_response, tmp_path):
+def test_token_exchange_failure_without_cache(console, token_response, kind, tmp_path):
     console.token_response = token_response
     console.resolve_responses = [_ok()]
 
     with pytest.raises(PolicyResolutionError) as exc_info:
         _load(tmp_path)
 
-    assert exc_info.value.kind == "auth"
+    assert exc_info.value.kind == kind
     assert console.resolve_calls == []
 
 
@@ -340,6 +362,7 @@ def test_cache_hit_skips_both_calls(console, tmp_path):
         {"agent_id": None},
         {"team_id": "team-other"},
         {"base_url": "https://other.example.com"},
+        {"client_id": "vk_other"},
     ],
 )
 def test_cache_key_covers_context_team_and_url(console, other, tmp_path):
@@ -405,19 +428,71 @@ def test_corrupt_cache_and_failure_fails_closed(console, tmp_path):
 @pytest.mark.parametrize(
     "failure",
     [
-        _mock_response(409, {"detail": "Resource conflict: rule_conflict: r1"}),
         _mock_response(500, {"detail": "policy_compile_failed: p1"}),
+        _mock_response(502, text="Bad Gateway"),
         _mock_response(200, text="<html>"),
+        _ok({"controls": [{}]}),
         httpx.ConnectError("refused"),
     ],
 )
-def test_failure_keeps_last_good_config(console, failure, tmp_path):
+def test_transient_failure_keeps_last_good_config(console, failure, tmp_path):
     console.resolve_responses = [_ok(), failure]
 
     first, _, _ = _load(tmp_path)
     second, _, _ = _load(tmp_path, cache_ttl_seconds=0)
 
     assert second == first
+
+
+@pytest.mark.parametrize(
+    "failures",
+    [
+        [_mock_response(401, {"detail": "nope"}), _mock_response(401, {"detail": "nope"})],
+        [_mock_response(403, {"detail": "Permission denied: agent:read"})],
+        [_mock_response(404, {"detail": "Resource not found: agent_id: x"})],
+        [_mock_response(409, {"detail": "Resource conflict: rule_conflict: r1"})],
+        [_mock_response(422, {"detail": "bad"})],
+    ],
+)
+def test_rejection_raises_despite_cache(console, failures, tmp_path):
+    console.resolve_responses = [_ok(), *failures]
+    _load(tmp_path)
+
+    with pytest.raises(PolicyResolutionError):
+        _load(tmp_path, cache_ttl_seconds=0)
+
+
+def test_token_rejection_raises_despite_cache(console, tmp_path):
+    console.resolve_responses = [_ok()]
+    _load(tmp_path)
+    console.token_response = _mock_response(401, {"detail": "revoked"})
+
+    with pytest.raises(PolicyResolutionError) as exc_info:
+        _load(tmp_path, cache_ttl_seconds=0)
+
+    assert exc_info.value.kind == "auth"
+
+
+def test_token_outage_keeps_last_good_config(console, tmp_path):
+    console.resolve_responses = [_ok()]
+    first, _, _ = _load(tmp_path)
+    console.token_response = _mock_response(503, {"detail": "down"})
+
+    second, _, _ = _load(tmp_path, cache_ttl_seconds=0)
+
+    assert second == first
+
+
+def test_unexpected_error_is_not_hidden_by_cache(console, tmp_path):
+    console.resolve_responses = [_ok()]
+    _load(tmp_path)
+
+    with patch(
+        "vijil_dome.utils.policy_resolution_loader._fetch_resolved_config",
+        side_effect=RuntimeError("bug"),
+    ):
+        with pytest.raises(RuntimeError, match="bug"):
+            _load(tmp_path, cache_ttl_seconds=0)
 
 
 def test_token_failure_keeps_last_good_config(console, tmp_path):
@@ -428,14 +503,6 @@ def test_token_failure_keeps_last_good_config(console, tmp_path):
     second, _, _ = _load(tmp_path, cache_ttl_seconds=0)
 
     assert second == first
-
-
-def test_no_fallback_raises_despite_cache(console, tmp_path):
-    console.resolve_responses = [_ok(), httpx.ConnectError("refused")]
-    _load(tmp_path)
-
-    with pytest.raises(PolicyResolutionError):
-        _load(tmp_path, cache_ttl_seconds=0, fallback_to_cache=False)
 
 
 def test_cache_write_failure_still_returns_config(console, tmp_path):
@@ -449,6 +516,23 @@ def test_cache_write_failure_still_returns_config(console, tmp_path):
     assert config["controls"] == [POLICY_CONTROL]
 
 
+@pytest.mark.parametrize("ok", [True, False])
+def test_unwritable_cache_dir_still_fetches(console, ok, tmp_path):
+    console.resolve_responses = [_ok() if ok else httpx.ConnectError("refused")]
+
+    with patch(
+        "vijil_dome.utils.policy_resolution_loader._get_config_cache_dir",
+        side_effect=PermissionError("read-only"),
+    ):
+        if ok:
+            config, _, _ = _load(tmp_path)
+            assert config["controls"] == [POLICY_CONTROL]
+        else:
+            with pytest.raises(PolicyResolutionError) as exc_info:
+                _load(tmp_path)
+            assert exc_info.value.kind == "unavailable"
+
+
 # Change detection
 
 
@@ -456,14 +540,25 @@ def test_has_changed_false(console, tmp_path):
     console.resolve_responses = [_ok(), _ok()]
     local, _, _ = _load(tmp_path)
 
-    assert _has_changed(local, tmp_path) is False
+    assert _has_changed(local) is False
 
 
 def test_has_changed_true(console, tmp_path):
     console.resolve_responses = [_ok(), _ok(CHANGED_CONFIG_BODY)]
     local, _, _ = _load(tmp_path)
 
-    assert _has_changed(local, tmp_path) is True
+    assert _has_changed(local) is True
+
+
+def test_has_changed_writes_no_cache(console, tmp_path):
+    console.resolve_responses = [_ok(), _ok(CHANGED_CONFIG_BODY)]
+    local, _, _ = _load(tmp_path)
+
+    assert _has_changed(local) is True
+    cached, _, _ = _load(tmp_path)
+
+    assert cached == local
+    assert len(console.resolve_calls) == 2
 
 
 def test_has_changed_raises_when_console_down(console, tmp_path):
@@ -471,7 +566,7 @@ def test_has_changed_raises_when_console_down(console, tmp_path):
     local, _, _ = _load(tmp_path)
 
     with pytest.raises(PolicyResolutionError):
-        _has_changed(local, tmp_path)
+        _has_changed(local)
 
 
 # VijilDome.create_from_policy_resolution

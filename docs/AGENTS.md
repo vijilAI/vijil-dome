@@ -139,9 +139,10 @@ dome = VijilDome.create_from_policy_resolution(
 ```
 
 Posts to `/v1/policy-resolution/resolve` with `X-Vijil-Team`. Separate from
-`create_from_api`. Change detection hashes `config_body`. On failure, keeps the
-last cached config; with none, raises `PolicyResolutionError`.
-`config_has_changed()` raises it instead of falling back.
+`create_from_api`. Change detection hashes `config_body`. Network errors, 5xx and
+malformed responses fall back to the last cached config; rejections (401, 403,
+404, 409, 422) raise `PolicyResolutionError`. `config_has_changed()` never
+touches the cache.
 
 ### Send telemetry to Console
 

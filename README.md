@@ -279,7 +279,7 @@ if dome.config_has_changed():
     ...  # rebuild
 ```
 
-Both take a team API key (Console → Profile → API Keys) and cache for `cache_ttl_seconds` (default 300). If resolution fails, the last cached config for that context is used; with none, `PolicyResolutionError` is raised (`kind` e.g. `conflict`, `code` e.g. `rule_conflict`). `config_has_changed()` raises it too when Console can't resolve, so an outage never reads as "unchanged".
+Both take a team API key (Console → Profile → API Keys) and cache for `cache_ttl_seconds` (default 300). On a network error, 5xx or malformed response, the last cached config for that context is used. A rejection (401, 403, 404, 409, 422), or a failure with nothing cached, raises `PolicyResolutionError` (`kind` e.g. `conflict`, `code` e.g. `rule_conflict`). `config_has_changed()` always fetches live and raises when Console can't resolve, so an outage never reads as "unchanged".
 
 
 ## Framework integrations

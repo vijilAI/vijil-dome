@@ -24,6 +24,7 @@ detection hashes the body.
 import hashlib
 import json
 import logging
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import httpx
@@ -37,6 +38,13 @@ from vijil_dome.utils.api_config_loader import (
 
 logger = logging.getLogger("vijil.dome")
 
+_STATUS_KINDS = {
+    401: "auth",
+    403: "permission_denied",
+    404: "not_found",
+    409: "conflict",
+    422: "invalid_request",
+}
 _DETAIL_KINDS = {
     "Permission denied": "permission_denied",
     "Resource not found": "not_found",
@@ -45,6 +53,8 @@ _DETAIL_KINDS = {
 _DETAIL_CODES = frozenset(
     {"agent_id", "person_id", "device_id", "rule_conflict", "directory_not_configured"}
 )
+# Kinds where Console or the network is at fault, so the last good config still applies.
+_FALLBACK_KINDS = frozenset({"unavailable", "compile_failed", "malformed"})
 
 
 class PolicyResolutionError(ValueError):
@@ -79,30 +89,29 @@ def _error_from_response(response: httpx.Response) -> PolicyResolutionError:
         detail = None
     detail = detail if isinstance(detail, str) else str(detail or response.text)
     segments = [s.strip() for s in detail.split(":")]
+    status = response.status_code
     if segments[0] == "policy_compile_failed":
-        kind, code = "compile_failed", None
-    elif response.status_code == 422:
-        kind, code = "invalid_request", None
+        kind = "compile_failed"
     else:
-        kind = _DETAIL_KINDS.get(segments[0], "unavailable")
-        code = segments[1] if len(segments) > 2 and segments[1] in _DETAIL_CODES else None
-    return PolicyResolutionError(response.status_code, detail, kind=kind, code=code)
-
-
-def _as_resolution_error(error: Exception) -> PolicyResolutionError:
-    if isinstance(error, PolicyResolutionError):
-        return error
-    if isinstance(error, httpx.HTTPStatusError):
-        # Only a 401 escapes _fetch_resolved_config, and only after the retry.
-        return PolicyResolutionError(
-            error.response.status_code, "Console rejected a fresh token", kind="auth"
+        kind = (
+            _DETAIL_KINDS.get(segments[0])
+            or _STATUS_KINDS.get(status)
+            or ("unavailable" if status >= 500 else "invalid_request")
         )
-    if isinstance(error, httpx.HTTPError):
-        return PolicyResolutionError(None, f"request failed: {error}", kind="unavailable")
-    if isinstance(error, ValueError):
-        # Raised by exchange_api_key_for_token.
-        return PolicyResolutionError(None, str(error), kind="auth")
-    return PolicyResolutionError(None, f"unexpected error: {error!r}", kind="unavailable")
+    code = segments[1] if len(segments) >= 2 and segments[1] in _DETAIL_CODES else None
+    return PolicyResolutionError(status, detail, kind=kind, code=code)
+
+
+def _token_error(error: ValueError) -> PolicyResolutionError:
+    """Classify a failed token exchange: a rejected key is ``auth``, an outage ``unavailable``."""
+    cause = error.__cause__
+    if isinstance(cause, httpx.HTTPStatusError):
+        status = cause.response.status_code
+        kind = "unavailable" if status >= 500 else "auth"
+        return PolicyResolutionError(status, str(error), kind=kind)
+    if isinstance(cause, httpx.HTTPError):
+        return PolicyResolutionError(None, str(error), kind="unavailable")
+    return PolicyResolutionError(None, str(error), kind="malformed")
 
 
 def config_body_hash(config_body: Dict[str, Any]) -> str:
@@ -154,6 +163,16 @@ def _fetch_resolved_config(
             f"malformed controls (got {type(controls).__name__}, expected a list)",
             kind="malformed",
         )
+    # Validate as the engine will, so a config that can't load never replaces the cache.
+    from vijil_dome.controls.models import Control
+
+    try:
+        for control in controls or []:
+            Control.model_validate(control)
+    except ValueError as e:
+        raise PolicyResolutionError(
+            response.status_code, f"invalid control: {e}", kind="malformed"
+        ) from e
 
     provenance = envelope.get("provenance")
     logger.info(
@@ -164,6 +183,64 @@ def _fetch_resolved_config(
         sorted(context),
     )
     return {**config_body, "id": config_body_hash(config_body)}
+
+
+def _resolution_context(
+    agent_id: Optional[str], person_id: Optional[str], device_id: Optional[str]
+) -> Dict[str, str]:
+    # Drop only None: an empty id goes to Console, which rejects it.
+    ids = (("agent_id", agent_id), ("person_id", person_id), ("device_id", device_id))
+    return {k: v for k, v in ids if v is not None}
+
+
+def _resolve_live(
+    base_url: str,
+    client_id: str,
+    client_secret: str,
+    team_id: str,
+    context: Dict[str, str],
+    access_token: Optional[str] = None,
+    token_expires_at: Optional[float] = None,
+) -> Tuple[Dict[str, Any], str, float]:
+    """Fetch a fresh resolved config, bypassing the cache."""
+    try:
+        return _fetch_with_token(
+            lambda jwt: _fetch_resolved_config(base_url, team_id, jwt, context),
+            base_url,
+            client_id,
+            client_secret,
+            access_token,
+            token_expires_at,
+        )
+    except httpx.HTTPStatusError as e:
+        # Only a 401 escapes _fetch_resolved_config, and only after the retry.
+        raise PolicyResolutionError(
+            e.response.status_code, "Console rejected a fresh token", kind="auth"
+        ) from e
+    except httpx.HTTPError as e:
+        raise PolicyResolutionError(None, f"request failed: {e}", kind="unavailable") from e
+    except PolicyResolutionError:
+        raise
+    except ValueError as e:
+        # Raised by exchange_api_key_for_token.
+        raise _token_error(e) from e
+
+
+def _cache_path(
+    cache_dir: Optional[str],
+    base_url: str,
+    team_id: str,
+    client_id: str,
+    context: Dict[str, str],
+) -> Optional[Path]:
+    key = json.dumps(
+        ["resolve", base_url.rstrip("/"), team_id, client_id, sorted(context.items())]
+    )
+    try:
+        return _get_config_cache_dir(cache_dir, key) / "config.json"
+    except OSError as e:
+        logger.warning("Resolved config caching disabled: %s", e)
+        return None
 
 
 def load_dome_config_from_resolution(
@@ -179,12 +256,12 @@ def load_dome_config_from_resolution(
     cache_ttl_seconds: int = 300,
     access_token: Optional[str] = None,
     token_expires_at: Optional[float] = None,
-    fallback_to_cache: bool = True,
 ) -> Tuple[Dict[str, Any], str, float]:
     """Load the config Console resolves for a context, with a TTL disk cache.
 
-    If the fetch fails and *fallback_to_cache* is set, returns the last config
-    cached for the context, however stale.
+    On a network error, 5xx, or malformed response, returns the last config
+    cached for the context, however stale. Rejections (401, 403, 404, 409,
+    422) always raise.
 
     Returns:
         Tuple of (config dict, access_token, token_expires_at).
@@ -192,41 +269,35 @@ def load_dome_config_from_resolution(
     Raises:
         PolicyResolutionError: The fetch failed and no cached config was used.
     """
-    context = {
-        k: v
-        for k, v in (("agent_id", agent_id), ("person_id", person_id), ("device_id", device_id))
-        if v
-    }
-    cache_key = json.dumps(["resolve", base_url.rstrip("/"), team_id, sorted(context.items())])
-    config_path = _get_config_cache_dir(cache_dir, cache_key) / "config.json"
+    context = _resolution_context(agent_id, person_id, device_id)
+    config_path = _cache_path(cache_dir, base_url, team_id, client_id, context)
 
-    cached = _read_cache(config_path, cache_ttl_seconds)
+    cached = _read_cache(config_path, cache_ttl_seconds) if config_path else None
     if cached is not None:
         return cached, access_token or "", token_expires_at or 0.0
 
     try:
-        config, access_token, token_expires_at = _fetch_with_token(
-            lambda jwt: _fetch_resolved_config(base_url, team_id, jwt, context),
-            base_url,
-            client_id,
-            client_secret,
-            access_token,
-            token_expires_at,
+        config, access_token, token_expires_at = _resolve_live(
+            base_url, client_id, client_secret, team_id, context, access_token, token_expires_at
         )
-    except Exception as e:
-        error = _as_resolution_error(e)
-        last_good = _read_cache(config_path) if fallback_to_cache else None
+    except PolicyResolutionError as error:
+        last_good = (
+            _read_cache(config_path)
+            if config_path and error.kind in _FALLBACK_KINDS
+            else None
+        )
         if last_good is None:
-            raise error from e
+            raise
         logger.warning(
             "Keeping the last good config (id %s): %s", last_good.get("id"), error
         )
         return last_good, access_token or "", token_expires_at or 0.0
 
-    try:
-        _write_json(config_path, config)
-    except OSError as e:
-        logger.warning("Couldn't cache the resolved config to %s: %s", config_path, e)
+    if config_path:
+        try:
+            _write_json(config_path, config)
+        except OSError as e:
+            logger.warning("Couldn't cache the resolved config to %s: %s", config_path, e)
     return config, access_token, token_expires_at
 
 
@@ -240,24 +311,13 @@ def resolved_config_has_changed(
     agent_id: Optional[str] = None,
     person_id: Optional[str] = None,
     device_id: Optional[str] = None,
-    cache_dir: Optional[str] = None,
 ) -> bool:
-    """Whether a fresh resolve differs from *local_config*.
+    """Whether a fresh resolve differs from *local_config*. Reads and writes no cache.
 
     Raises:
         PolicyResolutionError: Console couldn't resolve the config.
     """
-    remote_config, _, _ = load_dome_config_from_resolution(
-        base_url,
-        client_id,
-        client_secret,
-        team_id,
-        agent_id=agent_id,
-        person_id=person_id,
-        device_id=device_id,
-        cache_dir=cache_dir,
-        cache_ttl_seconds=0,
-        fallback_to_cache=False,
-    )
+    context = _resolution_context(agent_id, person_id, device_id)
+    remote_config, _, _ = _resolve_live(base_url, client_id, client_secret, team_id, context)
     local_id = local_config.get("id") or config_body_hash(local_config)
     return remote_config["id"] != local_id
