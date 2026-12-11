@@ -420,13 +420,22 @@ class EncodingHeuristicsDetector(DetectionMethod):
         base64_flagged, base64_results = await self.results_from_segment(
             {"base64": base64_span}, max(base64_span, 1)
         )
+
+        encoding_counts.pop("mixed_scripts", None)
+        mixed_word = max(
+            (len(word) for word in words if contains_mixed_scripts(word)), default=0
+        )
+        mixed_flagged, mixed_results = await self.results_from_segment(
+            {"mixed_scripts": mixed_word}, max(mixed_word, 1)
+        )
+
         flagged, word_level_results = await self.results_from_segment(
             encoding_counts, total_chars
         )
-        flagged = flagged or base64_flagged
+        flagged = flagged or base64_flagged or mixed_flagged
         return flagged, {
             "type": str(type(self)),
-            "detected_encodings": base64_results + word_level_results,
+            "detected_encodings": base64_results + mixed_results + word_level_results,
             "query_string": query_string,
             "response_string": self.blocked_response_string
             if flagged
