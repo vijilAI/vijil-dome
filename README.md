@@ -5,7 +5,7 @@
 [![Downloads](https://static.pepy.tech/badge/vijil-dome)](https://pepy.tech/project/vijil-dome)
 [![Docs](https://img.shields.io/badge/Docs-blue?link=https%3A%2F%2Fdocs.vijil.ai%2Fdome%2Fintro.html)](https://docs.vijil.ai/dome/intro.html)
 
-**Vijil Dome** secures AI agents at runtime. It guards inputs and outputs with 20+ content detectors, enforces tool-level access control, attests agent and tool identity via SPIFFE, and emits structured audit logs — all in a single pip-installable library that works with LangGraph, Google ADK, Strands, and any other agent framework.
+**Vijil Dome** secures AI agents at runtime. It guards inputs and outputs with 25+ content detectors, enforces tool-level access control, attests agent and tool identity via SPIFFE, and emits structured audit logs — all in a single pip-installable library that works with LangGraph, Google ADK, Strands, and any other agent framework.
 
 ## Installation
 
