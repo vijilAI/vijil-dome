@@ -1,0 +1,13 @@
+name: Notify on Community Contribution Label
+
+on:
+  pull_request_target:
+    types: [labeled]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  notify:
+    if: github.event.label.name == 'community contribution'
+    uses: vijilAI/.github/.github/workflows/notify-community-label.yml@main
