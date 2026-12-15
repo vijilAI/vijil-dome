@@ -137,10 +137,14 @@ class TestEvaluatorFailures:
 
 class TestFlagOnlyAffectsPreconditions:
     @pytest.mark.asyncio
-    async def test_plain_leaf_missing_is_still_a_non_match(self):
+    async def test_plain_leaf_missing_follows_on_error_not_the_flag(self):
         plain = _gate("channel", 'value == "sms"', precondition=False)
-        assert await _enforced(plain, {}) is False
-        assert await _enforced(plain, {}, skip_on_missing_condition=True) is False
+        step = Step(type="llm", name="n", output="hi")
+        for skip in (False, True):
+            engine = ControlEngine([_control(plain, skip_on_missing_condition=skip)])
+            result = await engine.evaluate(step, stage="post")
+            assert result.action == "deny"
+            assert "did not resolve" in result.matches[0].error
 
 
 class TestComposites:

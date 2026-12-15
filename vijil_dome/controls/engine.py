@@ -52,6 +52,10 @@ def run_sync(coro: Coroutine[Any, Any, T]) -> T:
     return asyncio.run(coro)
 
 
+class EvaluatorError(Exception):
+    """An evaluator could not judge a value."""
+
+
 class ControlEngine:
     """Evaluates a set of controls against a :class:`Step`.
 
@@ -63,6 +67,13 @@ class ControlEngine:
     The ``on_error`` field on each control's action determines
     failure semantics: ``fail_closed`` treats evaluator errors as a
     match (blocks), ``fail_open`` treats them as a non-match (passes).
+    An evaluator has errored if it raises, or if its result carries
+    error metadata.  A selector path that is absent from the step's
+    content counts as an error too; to apply a control only when a field
+    is present, gate it with a precondition leaf and set
+    ``skip_on_missing_condition``.  In a composite condition, ``on_error`` applies only
+    when the errored leaf could change the outcome: a true ``or`` child or
+    a false ``and`` child decides the result on its own.
     """
 
     def __init__(self, controls: list[Control] | None = None) -> None:
@@ -380,33 +391,55 @@ class ControlEngine:
             return await self._evaluate_leaf(node, step, step_data, skip_on_missing)
 
         if node.and_ is not None:
-            if node.early_exit:
-                for child in node.and_:
-                    if not await self._evaluate_condition(child, step, step_data, skip_on_missing):
-                        return False
-                return True
-            results = await asyncio.gather(
-                *(self._evaluate_condition(child, step, step_data, skip_on_missing)
-                  for child in node.and_)
+            return await self._evaluate_group(
+                node.and_, False, node.early_exit, step, step_data, skip_on_missing
             )
-            return all(results)
 
         if node.or_ is not None:
-            if node.early_exit:
-                for child in node.or_:
-                    if await self._evaluate_condition(child, step, step_data, skip_on_missing):
-                        return True
-                return False
-            results = await asyncio.gather(
-                *(self._evaluate_condition(child, step, step_data, skip_on_missing)
-                  for child in node.or_)
+            return await self._evaluate_group(
+                node.or_, True, node.early_exit, step, step_data, skip_on_missing
             )
-            return any(results)
 
         if node.not_ is not None:
             return not await self._evaluate_condition(node.not_, step, step_data, skip_on_missing)
 
         raise ValueError("ConditionNode is neither leaf nor composite")
+
+    async def _evaluate_group(
+        self, children: list[ConditionNode], decisive: bool, early_exit: bool,
+        step: Step, step_data: dict[str, Any], skip_on_missing: bool,
+    ) -> bool:
+        """Evaluate ``and`` (*decisive* is False) or ``or`` (*decisive* is True).
+
+        A child equal to *decisive* settles the group even if a sibling errored.
+        Otherwise the first child error propagates, so ``on_error`` applies.
+        """
+        evaluations = [
+            self._evaluate_condition(child, step, step_data, skip_on_missing)
+            for child in children
+        ]
+        outcomes: list[bool | BaseException] = []
+        if early_exit:
+            for index, evaluation in enumerate(evaluations):
+                try:
+                    matched = await evaluation
+                except Exception as exc:
+                    outcomes.append(exc)
+                    continue
+                if matched == decisive:
+                    for unused in evaluations[index + 1:]:
+                        unused.close()
+                    return decisive
+                outcomes.append(matched)
+        else:
+            outcomes = await asyncio.gather(*evaluations, return_exceptions=True)
+
+        if any(outcome is decisive for outcome in outcomes):
+            return decisive
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        return not decisive
 
     async def _evaluate_leaf(
         self, node: ConditionNode, step: Step,
@@ -430,11 +463,16 @@ class ControlEngine:
         if value is MISSING:
             if node.precondition:
                 return self._unresolved_precondition("Selector did not resolve", skip_on_missing)
-            return EvaluatorResult(matched=False, message="Selector did not resolve")
+            if _stage_lacks_root(step_data, node.selector):
+                return EvaluatorResult(matched=False, message="Selector did not resolve")
+            raise EvaluatorError(f"Selector {node.selector!r} did not resolve")
 
         evaluator = self._get_evaluator(node.evaluator.name)
         if not node.precondition:
-            return await evaluator.evaluate(value, node.evaluator.config)
+            result = await evaluator.evaluate(value, node.evaluator.config)
+            if _reports_error(result):
+                raise EvaluatorError(f"{node.evaluator.name}: {result.message}")
+            return result
 
         # An evaluator that cannot judge the value counts as missing context, not as on_error.
         try:
@@ -442,7 +480,7 @@ class ControlEngine:
         except Exception as exc:
             logger.warning("Precondition evaluator %s raised: %s", node.evaluator.name, exc)
             return self._unresolved_precondition(f"Evaluator error: {exc}", skip_on_missing)
-        if any(result.metadata.get(key) for key in _EVALUATOR_ERROR_METADATA_KEYS):
+        if _reports_error(result):
             return self._unresolved_precondition(result.message, skip_on_missing)
         return result
 
@@ -462,6 +500,23 @@ class ControlEngine:
 
 
 _EVALUATOR_ERROR_METADATA_KEYS = ("error", "schema_error")
+
+
+def _stage_lacks_root(step_data: dict[str, Any], selector: str) -> bool:
+    """True if *selector* reads the side of the step that this stage does not carry.
+
+    ``input.*`` has nothing to judge on an output check, nor ``output.*`` on
+    an input check, so that is not an error.
+    """
+    root = selector.split(".")[0].split("[")[0]
+    return root in ("input", "output") and step_data.get(root) is None
+
+
+def _reports_error(result: EvaluatorResult) -> bool:
+    """True if the evaluator returned a failure instead of raising it."""
+    return any(
+        result.metadata.get(key) is not None for key in _EVALUATOR_ERROR_METADATA_KEYS
+    )
 
 
 def _safe_regex_search(pattern: str, text: str) -> re.Match[str] | None:
