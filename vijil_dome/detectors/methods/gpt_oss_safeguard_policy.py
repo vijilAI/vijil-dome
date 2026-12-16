@@ -570,6 +570,7 @@ class PolicyGptOssSafeguard(LlmBaseDetector):
         except Exception as exc:
             return False, {
                 "config": self.config,
+                "label": "error",
                 "error": str(exc),
                 "parsed_output": {"error": str(exc)},
                 "response_string": query_string,

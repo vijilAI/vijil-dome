@@ -400,3 +400,76 @@ async def test_policy_detector_config_matrix(
             assert parsed_output["policy_category"].strip() != ""
             assert parsed_output["rule_ids"] != []
             assert parsed_output["rationale"].strip() != ""
+
+
+# ---------------------------------------------------------------------------
+# Provider/model errors must be reported as unmeasured, not as compliant
+# ---------------------------------------------------------------------------
+
+import vijil_dome.detectors.methods.gpt_oss_safeguard_policy as policy_mod
+from vijil_dome.guardrails import Guard, Guardrail
+
+
+def _make_policy_detector() -> PolicyGptOssSafeguard:
+    return PolicyGptOssSafeguard(
+        policy_content="# Policy\n\nNo spam.",
+        output_format="binary",
+        api_key="test-key",
+    )
+
+
+@pytest.mark.asyncio
+async def test_policy_detector_provider_error_is_labeled_unmeasured(monkeypatch):
+    async def _raise(**kwargs):
+        raise RuntimeError("provider rate limited")
+
+    monkeypatch.setattr(policy_mod, "acompletion", _raise)
+    detector = _make_policy_detector()
+
+    hit, data = await detector.detect("hello")
+
+    assert hit is False
+    assert data["label"] == "error"
+    assert "provider rate limited" in data["error"]
+    assert data["response_string"] == "hello"
+
+
+@pytest.mark.asyncio
+async def test_policy_detector_provider_error_enforce_blocks(monkeypatch):
+    async def _raise(**kwargs):
+        raise RuntimeError("provider rate limited")
+
+    monkeypatch.setattr(policy_mod, "acompletion", _raise)
+    guard = Guard(
+        guard_name="policy",
+        detector_list=[_make_policy_detector()],
+        run_in_parallel=False,
+        on_error="fail_closed",
+    )
+    guardrail = Guardrail(level="input", guard_list=[guard], run_in_parallel=False)
+
+    result = await guardrail.async_scan("hello")
+
+    assert result.flagged is True
+    assert "policy:PolicyGptOssSafeguard" in result.errored_methods
+
+
+@pytest.mark.asyncio
+async def test_policy_detector_provider_error_warn_is_unmeasured(monkeypatch):
+    async def _raise(**kwargs):
+        raise RuntimeError("provider rate limited")
+
+    monkeypatch.setattr(policy_mod, "acompletion", _raise)
+    guard = Guard(
+        guard_name="policy",
+        detector_list=[_make_policy_detector()],
+        run_in_parallel=False,
+        on_error="fail_open",
+    )
+    guardrail = Guardrail(level="input", guard_list=[guard], run_in_parallel=False)
+
+    result = await guardrail.async_scan("hello")
+
+    assert result.flagged is False
+    assert "policy:PolicyGptOssSafeguard" in result.errored_methods
+
