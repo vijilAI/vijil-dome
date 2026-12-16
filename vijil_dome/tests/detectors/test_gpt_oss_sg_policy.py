@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+import vijil_dome.detectors.methods.gpt_oss_safeguard_policy as policy_mod
 from vijil_dome.detectors import (
     POLICY_GPT_OSS_SAFEGUARD,
     DetectionCategory,
@@ -30,6 +31,7 @@ from vijil_dome.detectors.methods.gpt_oss_safeguard_policy import (
     build_system_prompt,
     normalize_query_for_classification,
 )
+from vijil_dome.guardrails import Guard, Guardrail
 
 SPAM_POLICY_FILE = (
     Path(__file__).parent.parent.parent
@@ -405,10 +407,6 @@ async def test_policy_detector_config_matrix(
 # ---------------------------------------------------------------------------
 # Provider/model errors must be reported as unmeasured, not as compliant
 # ---------------------------------------------------------------------------
-
-import vijil_dome.detectors.methods.gpt_oss_safeguard_policy as policy_mod
-from vijil_dome.guardrails import Guard, Guardrail
-
 
 def _make_policy_detector() -> PolicyGptOssSafeguard:
     return PolicyGptOssSafeguard(
