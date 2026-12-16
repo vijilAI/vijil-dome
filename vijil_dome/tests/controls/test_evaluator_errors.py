@@ -216,3 +216,43 @@ async def test_precondition_applies_control_only_when_field_present(value, expec
     )
     result = await ControlEngine([control]).evaluate(Step(type="tool", name="t", input=value))
     assert result.action == expected
+
+
+_OUTPUT = {"selector": "output", "evaluator": {"name": "stub", "config": {"outcome": "false"}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("early_exit", [False, True])
+@pytest.mark.parametrize(
+    "condition,expected",
+    [
+        ({"not": _OUTPUT}, "allow"),
+        ({"not": {"not": _OUTPUT}}, "allow"),
+        # A branch that can be judged still decides when it settles the result.
+        ({"or": [_OUTPUT, _leaf("true")]}, "deny"),
+        ({"not": {"and": [_OUTPUT, _leaf("false")]}}, "deny"),
+        # Otherwise the group is not applicable either, under negation too.
+        ({"and": [_OUTPUT, _leaf("true")]}, "allow"),
+        ({"not": {"and": [_OUTPUT, _leaf("true")]}}, "allow"),
+        ({"not": {"or": [_OUTPUT, _leaf("false")]}}, "allow"),
+        # An error matters only if the group could still match at this stage.
+        ({"and": [_OUTPUT, _leaf("error")]}, "allow"),
+        ({"or": [_OUTPUT, _leaf("error")]}, "deny"),
+    ],
+)
+async def test_unavailable_side_is_not_inverted(condition, expected, early_exit):
+    if "not" not in condition:
+        condition = {**condition, "early_exit": early_exit}
+    result = await _run(condition)
+    assert result.action == expected
+
+
+@pytest.mark.asyncio
+async def test_negated_input_leaf_is_not_judged_on_an_output_only_check():
+    control = _amount_control(condition={"not": {
+        "selector": "input.amount",
+        "evaluator": {"name": "regex", "config": {"pattern": "^9"}},
+    }})
+    step = Step(type="llm", name="m", output="hi")
+    result = await ControlEngine([control]).evaluate(step, stage="post")
+    assert result.action == "allow"

@@ -56,6 +56,10 @@ class EvaluatorError(Exception):
     """An evaluator could not judge a value."""
 
 
+class _NotApplicable(EvaluatorResult):
+    """A leaf with nothing to judge at this stage."""
+
+
 class ControlEngine:
     """Evaluates a set of controls against a :class:`Step`.
 
@@ -74,6 +78,12 @@ class ControlEngine:
     ``skip_on_missing_condition``.  In a composite condition, ``on_error`` applies only
     when the errored leaf could change the outcome: a true ``or`` child or
     a false ``and`` child decides the result on its own.
+
+    A leaf that reads the other stage's side of the step is not
+    applicable.  That is neither true nor false, so ``not`` cannot turn
+    it into a match, and it makes its group not applicable unless another
+    child settles the result.  A control that is not applicable does not
+    trigger.
     """
 
     def __init__(self, controls: list[Control] | None = None) -> None:
@@ -346,11 +356,12 @@ class ControlEngine:
                 metadata = result.metadata
                 message = result.message
             else:
-                triggered = await self._evaluate_condition(
+                outcome = await self._evaluate_condition(
                     control.condition, step, step_data,
                     skip_on_missing=control.skip_on_missing_condition,
                     stage=stage,
                 )
+                triggered = outcome is True
                 confidence = 1.0
                 metadata = {}
                 message = ""
@@ -390,7 +401,8 @@ class ControlEngine:
         step_data: dict[str, Any],
         skip_on_missing: bool = False,
         stage: Literal["pre", "post"] = "pre",
-    ) -> bool:
+    ) -> bool | None:
+        """True or False, or None if the node is not applicable at *stage*."""
         if node.is_leaf():
             return await self._evaluate_leaf(node, step, step_data, skip_on_missing, stage)
 
@@ -405,9 +417,10 @@ class ControlEngine:
             )
 
         if node.not_ is not None:
-            return not await self._evaluate_condition(
+            negated = await self._evaluate_condition(
                 node.not_, step, step_data, skip_on_missing, stage
             )
+            return None if negated is None else not negated
 
         raise ValueError("ConditionNode is neither leaf nor composite")
 
@@ -415,16 +428,18 @@ class ControlEngine:
         self, children: list[ConditionNode], decisive: bool, early_exit: bool,
         step: Step, step_data: dict[str, Any], skip_on_missing: bool,
         stage: Literal["pre", "post"],
-    ) -> bool:
+    ) -> bool | None:
         """Evaluate ``and`` (*decisive* is False) or ``or`` (*decisive* is True).
 
-        A child equal to *decisive* settles the group even if a sibling errored.
-        Otherwise the first child error propagates, so ``on_error`` applies.
+        A child equal to *decisive* settles the group. Failing that, an ``or``
+        raises a child's error before reporting not applicable, since the
+        errored child might have matched; an ``and`` with a child that is not
+        applicable cannot match, so it reports that first.
         """
-        def evaluation(child: ConditionNode) -> Coroutine[Any, Any, bool]:
+        def evaluation(child: ConditionNode) -> Coroutine[Any, Any, bool | None]:
             return self._evaluate_condition(child, step, step_data, skip_on_missing, stage)
 
-        outcomes: list[bool | BaseException] = []
+        outcomes: list[bool | BaseException | None] = []
         if early_exit:
             for child in children:
                 try:
@@ -432,7 +447,7 @@ class ControlEngine:
                 except Exception as exc:
                     outcomes.append(exc)
                     continue
-                if matched == decisive:
+                if matched is decisive:
                     return decisive
                 outcomes.append(matched)
         else:
@@ -442,19 +457,22 @@ class ControlEngine:
 
         if any(outcome is decisive for outcome in outcomes):
             return decisive
+        not_applicable = any(outcome is None for outcome in outcomes)
+        if not_applicable and not decisive:
+            return None
         for outcome in outcomes:
             if isinstance(outcome, BaseException):
                 raise outcome
-        return not decisive
+        return None if not_applicable else not decisive
 
     async def _evaluate_leaf(
         self, node: ConditionNode, step: Step,
         step_data: dict[str, Any],
         skip_on_missing: bool = False,
         stage: Literal["pre", "post"] = "pre",
-    ) -> bool:
+    ) -> bool | None:
         result = await self._evaluate_leaf_result(node, step, step_data, skip_on_missing, stage)
-        return result.matched
+        return None if isinstance(result, _NotApplicable) else result.matched
 
     async def _evaluate_leaf_result(
         self, node: ConditionNode, step: Step,
@@ -468,7 +486,7 @@ class ControlEngine:
             )
 
         if not node.precondition and _stage_lacks_root(step_data, node.selector, stage):
-            return EvaluatorResult(matched=False, message="Nothing to judge at this stage")
+            return _NotApplicable(matched=False, message="Nothing to judge at this stage")
 
         value = resolve(step, node.selector, _step_data=step_data)
         if value is MISSING:
