@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+
 import pytest
 
 from vijil_dome.controls.engine import ControlEngine
@@ -125,16 +128,78 @@ async def test_missing_selector_path_applies_on_error(value, on_error, expected)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selector,step", [
-    ("input.amount", Step(type="llm", name="m", output="hi")),
-    ("output.amount", Step(type="llm", name="m", input="hi")),
+@pytest.mark.parametrize("selector,stage,step", [
+    ("input", "post", Step(type="llm", name="m", output="hi")),
+    ("input.amount", "post", Step(type="llm", name="m", output="hi")),
+    ("output", "pre", Step(type="llm", name="m", input="hi")),
+    ("output.amount", "pre", Step(type="llm", name="m", input="hi")),
 ])
-async def test_side_the_stage_does_not_carry_is_not_an_error(selector, step):
+async def test_side_the_stage_does_not_carry_is_not_judged(selector, stage, step):
     control = _amount_control()
     control.condition.selector = selector
-    result = await ControlEngine([control]).evaluate(step)
+    # The evaluator would match None, so only skipping it can allow.
+    control.condition.evaluator.config["pattern"] = "^$"
+    result = await ControlEngine([control]).evaluate(step, stage=stage)
     assert result.action == "allow"
     assert result.matches[0].error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector,stage,step", [
+    ("input.amount", "pre", Step(type="tool", name="t", input=None)),
+    ("output.amount", "post", Step(type="tool", name="t", input={}, output=None)),
+])
+async def test_null_on_the_stage_being_checked_applies_on_error(selector, stage, step):
+    control = _amount_control()
+    control.condition.selector = selector
+    result = await ControlEngine([control]).evaluate(step, stage=stage)
+    assert result.action == "deny"
+    assert "did not resolve" in result.matches[0].error
+
+
+@pytest.mark.asyncio
+async def test_input_is_still_judged_after_the_call_when_the_step_has_it():
+    step = Step(type="tool", name="t", input={"amount": 9}, output="done")
+    result = await ControlEngine([_amount_control()]).evaluate(step, stage="post")
+    assert result.action == "deny"
+
+
+@pytest.mark.asyncio
+async def test_cancel_on_deny_leaves_no_unawaited_coroutine():
+    started = asyncio.Event()
+
+    class _HangOrDeny:
+        async def evaluate(self, value, config):
+            if config["outcome"] == "hang":
+                started.set()
+                await asyncio.sleep(60)
+            await started.wait()
+            return EvaluatorResult(matched=True)
+
+    def control(name, condition):
+        return Control.model_validate(
+            {"name": name, "condition": condition, "action": {"decision": "deny"}}
+        )
+
+    engine = ControlEngine([
+        control("slow", {"and": [_leaf("hang"), _leaf("hang")], "early_exit": True}),
+        control("fast", _leaf("deny")),
+    ])
+    engine._evaluator_cache["stub"] = _HangOrDeny()
+
+    created = []
+    evaluate_condition = engine._evaluate_condition
+
+    def record(*args, **kwargs):
+        created.append(evaluate_condition(*args, **kwargs))
+        return created[-1]
+
+    engine._evaluate_condition = record
+    result = await engine.evaluate(Step(type="tool", name="t", input="x"))
+
+    assert result.action == "deny"
+    assert created
+    assert [inspect.getcoroutinestate(c) for c in created] == [inspect.CORO_CLOSED] * len(created)
 
 
 @pytest.mark.asyncio
