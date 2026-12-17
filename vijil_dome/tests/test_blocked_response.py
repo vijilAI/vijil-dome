@@ -14,10 +14,7 @@
 #
 # vijil and vijil-dome are trademarks owned by Vijil Inc.
 
-"""The end user sees only the blocked message, never which guard or method fired.
-
-Uses encoding-heuristics (no model weights, no network) for a real detector hit.
-"""
+"""The end user sees only the blocked message, never which guard or method fired."""
 
 from __future__ import annotations
 

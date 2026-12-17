@@ -691,15 +691,7 @@ class Guardrail:
         return False
 
     def _blocked_response(self, guard_result: GuardResult) -> str:
-        """User-facing response when ``guard_result`` blocked the request.
-
-        Only the configured blocked message. The guard's own response names
-        the guard and detection method that fired ("Guard:<name> Method:..."),
-        which would tell the end user which defense stopped them; it stays in
-        ``guard_exec_details`` and telemetry for operators. A fail-closed block
-        (nothing triggered, a detector errored) keeps its fixed refusal, which
-        names neither.
-        """
+        """Blocked message shown to the user; guard/method names stay in the trace."""
         if guard_result.errored_methods and not guard_result.triggered_methods:
             return self.blocked_response_string + FAIL_CLOSED_BLOCKED_RESPONSE
         return self.blocked_response_string
