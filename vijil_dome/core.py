@@ -119,6 +119,8 @@ class VijilDome:
         self._api_cache_dir: str | None = None
         self._api_access_token: str | None = None
         self._api_token_expires_at: float | None = None
+        # Set by create_from_policy_resolution(); see config_has_changed().
+        self._resolution_ids: dict[str, str | None] | None = None
 
         if isinstance(policy, (str, Path)):
             self._engine.load_controls_from_file(str(policy))
@@ -305,22 +307,95 @@ class VijilDome:
             config_dict, enforce=enforce, agent_id=agent_id, team_id=team_id
         )
 
-        vijil_dome._api_base_url = base_url
-        vijil_dome._api_client_id = client_id
-        vijil_dome._api_client_secret = client_secret
-        vijil_dome._api_agent_id = agent_id
-        vijil_dome._api_team_id = team_id
-        vijil_dome._api_config_dict = config_dict
-        vijil_dome._api_cache_dir = cache_dir
-        vijil_dome._api_access_token = access_token
-        vijil_dome._api_token_expires_at = token_expires_at
+        vijil_dome._bind_console_source(
+            base_url, client_id, client_secret, agent_id, team_id,
+            config_dict, cache_dir, access_token, token_expires_at,
+        )
         return vijil_dome
+
+    @staticmethod
+    def create_from_policy_resolution(
+        client_id: str,
+        client_secret: str,
+        team_id: str,
+        *,
+        agent_id: str | None = None,
+        person_id: str | None = None,
+        device_id: str | None = None,
+        base_url: str = DEFAULT_CONSOLE_API_BASE_URL,
+        cache_dir: str | None = None,
+        cache_ttl_seconds: int = 300,
+        enforce: bool = True,
+    ) -> "VijilDome":
+        """Create a VijilDome from Console's policy resolution for a context.
+
+        Resolves *team_id*'s Policies plus any given person, device and agent
+        (Identify ids, passed through as given). Separate from
+        :meth:`create_from_api`; the two are never merged. On a network error,
+        5xx or malformed response, the last config cached for the context is
+        used, however stale.
+
+        Raises:
+            PolicyResolutionError: Console rejected the request (401, 403, 404,
+                409, 422), or failed with nothing cached.
+        """
+        from vijil_dome.utils.policy_resolution_loader import (
+            load_dome_config_from_resolution,
+        )
+
+        config_dict, access_token, token_expires_at = load_dome_config_from_resolution(
+            base_url,
+            client_id,
+            client_secret,
+            team_id,
+            agent_id=agent_id,
+            person_id=person_id,
+            device_id=device_id,
+            cache_dir=cache_dir,
+            cache_ttl_seconds=cache_ttl_seconds,
+        )
+
+        vijil_dome = VijilDome.from_config(
+            config_dict, enforce=enforce, agent_id=agent_id, team_id=team_id
+        )
+        vijil_dome._bind_console_source(
+            base_url, client_id, client_secret, agent_id, team_id,
+            config_dict, cache_dir, access_token, token_expires_at,
+        )
+        vijil_dome._resolution_ids = {
+            "agent_id": agent_id,
+            "person_id": person_id,
+            "device_id": device_id,
+        }
+        return vijil_dome
+
+    def _bind_console_source(
+        self,
+        base_url: str,
+        client_id: str,
+        client_secret: str,
+        agent_id: str | None,
+        team_id: str,
+        config_dict: dict[str, Any],
+        cache_dir: str | None,
+        access_token: str,
+        token_expires_at: float,
+    ) -> None:
+        self._api_base_url = base_url
+        self._api_client_id = client_id
+        self._api_client_secret = client_secret
+        self._api_agent_id = agent_id
+        self._api_team_id = team_id
+        self._api_config_dict = config_dict
+        self._api_cache_dir = cache_dir
+        self._api_access_token = access_token
+        self._api_token_expires_at = token_expires_at
 
     def config_has_changed(self) -> bool:
         """Check whether the remote config has changed since this instance was created.
 
-        Only works for instances created via :meth:`create_from_s3` or
-        :meth:`create_from_api`.
+        Only works for instances created via :meth:`create_from_s3`,
+        :meth:`create_from_api` or :meth:`create_from_policy_resolution`.
 
         Returns:
             ``True`` if the remote config differs from the one used to
@@ -340,6 +415,18 @@ class VijilDome:
                 **(self._s3_aws_kwargs or {}),
             )
 
+        if self._resolution_ids is not None:
+            from vijil_dome.utils.policy_resolution_loader import resolved_config_has_changed
+
+            return resolved_config_has_changed(
+                local_config=self._api_config_dict,  # type: ignore[arg-type]
+                base_url=self._api_base_url,  # type: ignore[arg-type]
+                client_id=self._api_client_id,  # type: ignore[arg-type]
+                client_secret=self._api_client_secret,  # type: ignore[arg-type]
+                team_id=self._api_team_id,  # type: ignore[arg-type]
+                **self._resolution_ids,
+            )
+
         if self._api_base_url is not None and self._api_agent_id is not None:
             from vijil_dome.utils.api_config_loader import api_config_has_changed
 
@@ -355,7 +442,8 @@ class VijilDome:
 
         raise ValueError(
             "config_has_changed() is only available for VijilDome instances "
-            "created via VijilDome.create_from_s3() or VijilDome.create_from_api()."
+            "created via VijilDome.create_from_s3(), VijilDome.create_from_api() "
+            "or VijilDome.create_from_policy_resolution()."
         )
 
     @property
