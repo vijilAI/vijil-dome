@@ -207,7 +207,7 @@ def test_observers_see_every_check_and_cannot_break_it() -> None:
     c = client(srv)
     seen = []
     c.observe(lambda e, v: seen.append((e.name, v.decision)))
-    c.observe(lambda e, v: 1 / 0)
+    c.observe(lambda e, v: [][0])
     assert c.start_session("s1").check(pay()).allowed
     assert seen == [("pay", "allow")]
 
@@ -435,3 +435,69 @@ def test_router_gives_up_after_max_blocks_counting_denies_too() -> None:
     router = DomeGuard(client(FakeServer())).router(allow="t", steer="a", deny="a", max_blocks=2, give_up="stop")
     assert router({"dome": {"decision": "deny", "blocks": 2}}) == "a"
     assert router({"dome": {"decision": "deny", "blocks": 3}}) == "stop"
+
+
+def test_wrap_refuses_a_checkpoint_it_could_never_run() -> None:
+    c = client(FakeServer())
+    guard = DomeGuard(c)
+    with pytest.raises(ValueError, match="before_event"):
+        guard.wrap(lambda s: {}, before=c.checkpoint("b", "tool_call", ["is_pay"]))
+    with pytest.raises(ValueError, match="after_event"):
+        guard.wrap(lambda s: {}, after=c.checkpoint("a", "tool_result", []))
+
+
+def test_a_blocked_after_check_discards_everything_the_node_produced() -> None:
+    srv = FakeServer()
+    c = client(srv)
+    guard = DomeGuard(c)
+    node = guard.wrap(
+        lambda s: {"result": "secret", "messages": [("tool", "secret")]}, name="lookup",
+        after=c.checkpoint("after_lookup", "tool_result", []), after_event=lambda s, u: Event.build("tool_result", "lookup", result="x"),
+        on_block=lambda v, s: {"messages": [("tool", "held back")]},
+    )
+    srv.decision = {"decision": "deny"}
+    out = node({"messages": []}, {"configurable": {"thread_id": "s1"}})
+    assert "result" not in out and out["messages"] == [("tool", "held back")]
+
+
+def test_a_skipped_check_keeps_the_run_counts() -> None:
+    c = client(FakeServer())
+    node = DomeGuard(c).node(lambda s: None)
+    prior = {"decision": "steer", "steers": 2, "blocks": 3}
+    out = node({"dome": prior}, {"configurable": {"thread_id": "s1"}})
+    assert out["dome"]["steers"] == 2 and out["dome"]["blocks"] == 3
+
+
+def test_wrap_passes_the_run_config_to_a_node_that_asks_for_it() -> None:
+    seen = []
+    node = DomeGuard(client(FakeServer())).wrap(lambda state, config: seen.append(config) or {}, name="n")
+    node({"messages": []}, {"configurable": {"thread_id": "s1"}})
+    assert seen == [{"configurable": {"thread_id": "s1"}}]
+
+
+def test_a_result_event_cannot_name_the_tool_twice() -> None:
+    c = client(FakeServer())
+
+    @c.guard(after=c.checkpoint("after_pay", "tool_result", []), result_event=lambda result, amount: {"tool": "pay", "result": result})
+    def pay_fn(amount: int) -> int:
+        return amount
+
+    with c.start_session("s1"):
+        assert pay_fn(5) == 5
+
+
+def test_resuming_a_session_continues_at_the_servers_step() -> None:
+    srv = FakeServer()
+    srv.script = [httpx.Response(200, json={"step": 4})]
+    s = client(srv).start_session("s1")
+    assert s.step == 4
+
+
+def test_concurrent_checks_on_one_session_send_distinct_steps() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    srv = FakeServer()
+    with client(srv).start_session("s1") as s, ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: s.check(pay()), range(16)))
+    steps = [c[2]["step"] for c in srv.calls if c[1].endswith("/events")]
+    assert sorted(steps) == list(range(16))

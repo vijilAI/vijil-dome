@@ -34,6 +34,13 @@ def steer_as_tool_message(verdict: Verdict, state: State) -> dict[str, Any]:
     return {"messages": [ToolMessage(f"[Policy] {verdict.message}", tool_call_id=c["id"], status="error") for c in calls]}
 
 
+def _require_events(before: Any, before_event: Any, after: Any, after_event: Any) -> None:
+    if before is not None and before_event is None:
+        raise ValueError("a before checkpoint needs before_event")
+    if after is not None and after_event is None:
+        raise ValueError("an after checkpoint needs after_event")
+
+
 class _Guard:
     """What the sync and async guards share: the state each verdict leaves, and the router."""
 
@@ -120,7 +127,7 @@ class DomeGuard(_Guard):
         def dome_node(state, config=None):  # noqa: ANN001, ANN202
             event = to_event(state)
             if event is None:
-                return {key: Verdict("allow").to_dict()}
+                return self._update(Verdict("allow"), state, key)
             session = self.session(config)
             verdict = checkpoint.check(event, session=session) if checkpoint is not None else session.check(event)
             return self._update(verdict, state, key, on_steer)
@@ -131,8 +138,10 @@ class DomeGuard(_Guard):
              after_event: Callable[[State, Any], Any] | None = None, name: str | None = None, key: str = "dome",
              on_block: Callable[[Verdict, State], dict[str, Any]] | None = None) -> Callable[..., dict[str, Any]]:
         """Check the pending call before ``fn`` and its update after; a held-back check drops ``fn``'s result."""
-        node_name = name or getattr(fn, "__name__", "node")
+        node_name = name or str(getattr(fn, "__name__", "node"))
         hook = on_block or steer_as_tool_message
+        _require_events(before, before_event, after, after_event)
+        takes_config = "config" in inspect.signature(fn).parameters
         if before is not None:
             self._record(node_name, "before", before)
         if after is not None:
@@ -145,12 +154,11 @@ class DomeGuard(_Guard):
                 verdict = before.check(ev, session=session)
                 if verdict.blocked:
                     return self._update(verdict, state, key, hook, on_any_block=True)
-            update = dict(fn(state) or {})
+            update = dict((fn(state, config) if takes_config else fn(state)) or {})
             if after is not None and (ev := after_event(state, update) if after_event else None) is not None:
                 after_verdict = after.check(ev, session=session)
                 if after_verdict.blocked:
-                    held = self._update(after_verdict, state, key, hook, on_any_block=True)
-                    return {**{k: v for k, v in update.items() if k != "messages"}, **held}
+                    return self._update(after_verdict, state, key, hook, on_any_block=True)
                 verdict = after_verdict
             return {**update, **self._update(verdict or Verdict("allow"), state, key)}
 
@@ -189,7 +197,7 @@ class AsyncDomeGuard(_Guard):
             if inspect.isawaitable(event):
                 event = await event
             if event is None:
-                return {key: Verdict("allow").to_dict()}
+                return self._update(Verdict("allow"), state, key)
             session = await self.session(config)
             verdict = await checkpoint.check(event, session=session) if checkpoint is not None else await session.check(event)
             return self._update(verdict, state, key, on_steer)
@@ -200,8 +208,10 @@ class AsyncDomeGuard(_Guard):
              after_event: Callable[[State, Any], Any] | None = None, name: str | None = None, key: str = "dome",
              on_block: Callable[[Verdict, State], dict[str, Any]] | None = None) -> Callable[..., Any]:
         """Like :meth:`DomeGuard.wrap`; the node is a coroutine, and ``fn`` and the event builders may be ``async``."""
-        node_name = name or getattr(fn, "__name__", "node")
+        node_name = name or str(getattr(fn, "__name__", "node"))
         hook = on_block or steer_as_tool_message
+        _require_events(before, before_event, after, after_event)
+        takes_config = "config" in inspect.signature(fn).parameters
         if before is not None:
             self._record(node_name, "before", before)
         if after is not None:
@@ -217,12 +227,11 @@ class AsyncDomeGuard(_Guard):
                 verdict = await before.check(ev, session=session)
                 if verdict.blocked:
                     return self._update(verdict, state, key, hook, on_any_block=True)
-            update = dict(await maybe(fn(state)) or {})
+            update = dict(await maybe(fn(state, config) if takes_config else fn(state)) or {})
             if after is not None and (ev := await maybe(after_event(state, update)) if after_event else None) is not None:
                 after_verdict = await after.check(ev, session=session)
                 if after_verdict.blocked:
-                    held = self._update(after_verdict, state, key, hook, on_any_block=True)
-                    return {**{k: v for k, v in update.items() if k != "messages"}, **held}
+                    return self._update(after_verdict, state, key, hook, on_any_block=True)
                 verdict = after_verdict
             return {**update, **self._update(verdict or Verdict("allow"), state, key)}
 

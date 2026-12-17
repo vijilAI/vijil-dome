@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import logging
+import threading
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import replace
@@ -99,15 +101,17 @@ class Session(_Base):
     def __init__(self, transport: Transport, *args: Any, **kw: Any) -> None:
         super().__init__(*args, **kw)
         self._t = transport
+        self._turn = threading.Lock()
 
     def start(self) -> Session:
         """Start the session on the server. Starting a live session again with the same sensors resumes it."""
         if not self._enabled:
             return self
         try:
-            self._t.request("POST", self._path, {"aps": self._sensors.names})
+            started = self._t.request("POST", self._path, {"aps": self._sensors.names})
         except ApiError as exc:
             raise self._start_error(exc) from exc
+        self._step = started.get("step", self._step)
         return self
 
     def end(self) -> Ended:
@@ -134,9 +138,10 @@ class Session(_Base):
         if not self._enabled:
             verdict = Verdict("allow", bypassed=True, checkpoint=checkpoint)
         else:
-            values = self._sensors.read(ev, self._recent(), sensors)
-            verdict = replace(self._send(ev, values), checkpoint=checkpoint)
-            self._remember(ev)
+            with self._turn:
+                values = self._sensors.read(ev, self._recent(), sensors)
+                verdict = replace(self._send(ev, values), checkpoint=checkpoint)
+                self._remember(ev)
         self._notify(ev, verdict)
         return verdict
 
@@ -173,14 +178,16 @@ class AsyncSession(_Base):
     def __init__(self, transport: AsyncTransport, *args: Any, **kw: Any) -> None:
         super().__init__(*args, **kw)
         self._t = transport
+        self._turn = asyncio.Lock()
 
     async def start(self) -> AsyncSession:
         if not self._enabled:
             return self
         try:
-            await self._t.request("POST", self._path, {"aps": self._sensors.names})
+            started = await self._t.request("POST", self._path, {"aps": self._sensors.names})
         except ApiError as exc:
             raise self._start_error(exc) from exc
+        self._step = started.get("step", self._step)
         return self
 
     async def end(self) -> Ended:
@@ -206,9 +213,10 @@ class AsyncSession(_Base):
         if not self._enabled:
             verdict = Verdict("allow", bypassed=True, checkpoint=checkpoint)
         else:
-            values = await self._sensors.aread(ev, self._recent(), sensors)
-            verdict = replace(await self._send(ev, values), checkpoint=checkpoint)
-            self._remember(ev)
+            async with self._turn:
+                values = await self._sensors.aread(ev, self._recent(), sensors)
+                verdict = replace(await self._send(ev, values), checkpoint=checkpoint)
+                self._remember(ev)
         self._notify(ev, verdict)
         return verdict
 

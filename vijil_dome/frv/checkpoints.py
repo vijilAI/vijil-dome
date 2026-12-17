@@ -7,7 +7,7 @@ import inspect
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from vijil_dome.frv.errors import DomeBlocked, DomeNormsError, DomeSteered
 from vijil_dome.frv.models import EVENT_KINDS, Event, Verdict
@@ -67,7 +67,7 @@ def raise_blocked(verdict: Verdict) -> Any:
     raise (DomeSteered if verdict.steered else DomeBlocked)(verdict)
 
 
-def guard(client: Any, *, before: _Checkpoint | None = None, after: _Checkpoint | None = None, name: str | None = None,
+def guard(client: Any, *, before: Checkpoint | AsyncCheckpoint | None = None, after: Checkpoint | AsyncCheckpoint | None = None, name: str | None = None,
           event: Callable[..., dict[str, Any]] | None = None, result_event: Callable[..., dict[str, Any]] | None = None,
           on_block: Callable[[Verdict], Any] = raise_blocked) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator: check a call before it runs and its result after; a blocked ``before`` skips the call."""
@@ -85,7 +85,8 @@ def guard(client: Any, *, before: _Checkpoint | None = None, after: _Checkpoint 
             return {k: v for k, v in event(*args, **kwargs).items() if k != "tool"} if event else {"args": named(args, kwargs)}
 
         def result_fields(result: Any, args: tuple, kwargs: dict) -> dict[str, Any]:
-            return result_event(result, *args, **kwargs) if result_event else {"args": named(args, kwargs), "result": result}
+            fields = result_event(result, *args, **kwargs) if result_event else {"args": named(args, kwargs), "result": result}
+            return {k: v for k, v in fields.items() if k != "tool"}
 
         async def maybe(x: Any) -> Any:
             return await x if inspect.isawaitable(x) else x
@@ -106,12 +107,12 @@ def guard(client: Any, *, before: _Checkpoint | None = None, after: _Checkpoint 
         @functools.wraps(fn)
         def swrapper(*args: Any, **kwargs: Any) -> Any:
             if before is not None:
-                v = before.check(tool=tool, **call_fields(args, kwargs))
+                v = cast(Verdict, before.check(tool=tool, **call_fields(args, kwargs)))
                 if v.blocked:
                     return on_block(v)
             result = fn(*args, **kwargs)
             if after is not None:
-                v = after.check(tool=tool, **result_fields(result, args, kwargs))
+                v = cast(Verdict, after.check(tool=tool, **result_fields(result, args, kwargs)))
                 if v.blocked:
                     return on_block(v)
             return result
