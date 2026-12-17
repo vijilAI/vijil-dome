@@ -39,6 +39,7 @@ class _Base:
         self.agent_id, self.session_id = agent_id, session_id
         self._sensors, self._fail_mode, self._enabled, self._observers = sensors, fail_mode, enabled, observers
         self._step = 0
+        self._delivery_unknown = False
         self._history: list[Event] = []
         self.ended: Ended | None = None
         self._tokens: list[contextvars.Token] = []
@@ -151,11 +152,15 @@ class Session(_Base):
         except (ServerUnavailable, ApiError) as exc:
             if isinstance(exc, ApiError) and exc.status != 429:
                 raise
+            self._delivery_unknown = True
             return self._unavailable(exc, values)
         self._step = raw["step"] + 1
         return Verdict.from_wire(raw, values)
 
     def _post_event(self, body: dict[str, Any]) -> dict[str, Any]:
+        if self._delivery_unknown:
+            self._step = self._t.request("GET", self._path)["step"]
+            self._delivery_unknown = False
         for attempt in range(2):
             try:
                 return self._t.request("POST", self._path + "/events", {"step": self._step, **body})
@@ -226,11 +231,15 @@ class AsyncSession(_Base):
         except (ServerUnavailable, ApiError) as exc:
             if isinstance(exc, ApiError) and exc.status != 429:
                 raise
+            self._delivery_unknown = True
             return self._unavailable(exc, values)
         self._step = raw["step"] + 1
         return Verdict.from_wire(raw, values)
 
     async def _post_event(self, body: dict[str, Any]) -> dict[str, Any]:
+        if self._delivery_unknown:
+            self._step = (await self._t.request("GET", self._path))["step"]
+            self._delivery_unknown = False
         for attempt in range(2):
             try:
                 return await self._t.request("POST", self._path + "/events", {"step": self._step, **body})

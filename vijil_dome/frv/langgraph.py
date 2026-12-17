@@ -18,7 +18,10 @@ ToEvent = Callable[[State], Any]  # Event | dict | None (or an awaitable of one,
 
 def thread_id(config: Mapping[str, Any] | None) -> str:
     """The LangGraph thread (``config["configurable"]["thread_id"]``): one Dome session per thread."""
-    return str(((config or {}).get("configurable") or {}).get("thread_id") or "default")
+    tid = ((config or {}).get("configurable") or {}).get("thread_id")
+    if not tid:
+        raise ValueError("invoke the graph with config={'configurable': {'thread_id': ...}}, or pass session_id= to the guard")
+    return str(tid)
 
 
 def steer_as_user_message(verdict: Verdict, state: State) -> dict[str, Any]:
@@ -32,6 +35,15 @@ def steer_as_tool_message(verdict: Verdict, state: State) -> dict[str, Any]:
 
     calls = getattr(state["messages"][-1], "tool_calls", None) or []
     return {"messages": [ToolMessage(f"[Policy] {verdict.message}", tool_call_id=c["id"], status="error") for c in calls]}
+
+
+def _config_caller(fn: Callable[..., Any]) -> Callable[[State, Any], Any]:
+    param = inspect.signature(fn).parameters.get("config")
+    if param is None:
+        return lambda state, config: fn(state)
+    if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+        return lambda state, config: fn(state, config)
+    return lambda state, config: fn(state, config=config)
 
 
 def _require_events(before: Any, before_event: Any, after: Any, after_event: Any) -> None:
@@ -113,9 +125,15 @@ class DomeGuard(_Guard):
 
     def end(self, config: Mapping[str, Any] | None = None) -> Ended | None:
         """End this thread's session (call when the conversation is over) and return the final verdicts."""
+        sid = self._session_id(config)
         with self._lock:
-            s = self._sessions.pop(self._session_id(config), None)
-        return s.end() if s else None
+            s = self._sessions.get(sid)
+        if s is None:
+            return None
+        ended = s.end()
+        with self._lock:
+            self._sessions.pop(sid, None)
+        return ended
 
     def node(self, to_event: ToEvent, *, checkpoint: Any = None, name: str = "dome", key: str = "dome",
              on_steer: Callable[[Verdict, State], dict[str, Any]] | None = None) -> Callable[..., dict[str, Any]]:
@@ -141,7 +159,7 @@ class DomeGuard(_Guard):
         node_name = name or str(getattr(fn, "__name__", "node"))
         hook = on_block or steer_as_tool_message
         _require_events(before, before_event, after, after_event)
-        takes_config = "config" in inspect.signature(fn).parameters
+        call_node = _config_caller(fn)
         if before is not None:
             self._record(node_name, "before", before)
         if after is not None:
@@ -154,7 +172,7 @@ class DomeGuard(_Guard):
                 verdict = before.check(ev, session=session)
                 if verdict.blocked:
                     return self._update(verdict, state, key, hook, on_any_block=True)
-            update = dict((fn(state, config) if takes_config else fn(state)) or {})
+            update = dict(call_node(state, config) or {})
             if after is not None and (ev := after_event(state, update) if after_event else None) is not None:
                 after_verdict = after.check(ev, session=session)
                 if after_verdict.blocked:
@@ -182,9 +200,15 @@ class AsyncDomeGuard(_Guard):
             return self._sessions[sid]
 
     async def end(self, config: Mapping[str, Any] | None = None) -> Ended | None:
+        sid = self._session_id(config)
         async with self._lock:
-            s = self._sessions.pop(self._session_id(config), None)
-        return await s.end() if s else None
+            s = self._sessions.get(sid)
+        if s is None:
+            return None
+        ended = await s.end()
+        async with self._lock:
+            self._sessions.pop(sid, None)
+        return ended
 
     def node(self, to_event: ToEvent, *, checkpoint: Any = None, name: str = "dome", key: str = "dome",
              on_steer: Callable[[Verdict, State], dict[str, Any]] | None = None) -> Callable[..., Any]:
@@ -211,7 +235,7 @@ class AsyncDomeGuard(_Guard):
         node_name = name or str(getattr(fn, "__name__", "node"))
         hook = on_block or steer_as_tool_message
         _require_events(before, before_event, after, after_event)
-        takes_config = "config" in inspect.signature(fn).parameters
+        call_node = _config_caller(fn)
         if before is not None:
             self._record(node_name, "before", before)
         if after is not None:
@@ -227,7 +251,7 @@ class AsyncDomeGuard(_Guard):
                 verdict = await before.check(ev, session=session)
                 if verdict.blocked:
                     return self._update(verdict, state, key, hook, on_any_block=True)
-            update = dict(await maybe(fn(state, config) if takes_config else fn(state)) or {})
+            update = dict(await maybe(call_node(state, config)) or {})
             if after is not None and (ev := await maybe(after_event(state, update)) if after_event else None) is not None:
                 after_verdict = await after.check(ev, session=session)
                 if after_verdict.blocked:

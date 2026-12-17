@@ -506,3 +506,42 @@ def test_concurrent_checks_on_one_session_send_distinct_steps() -> None:
         list(pool.map(lambda _: s.check(pay()), range(16)))
     steps = [c[2]["step"] for c in srv.calls if c[1].endswith("/events")]
     assert sorted(steps) == list(range(16))
+
+
+def test_a_graph_run_without_a_thread_id_is_refused() -> None:
+    node = DomeGuard(client(FakeServer())).node(lambda s: pay())
+    with pytest.raises(ValueError, match="thread_id"):
+        node({"messages": []}, {})
+
+
+def test_a_failed_end_can_be_retried() -> None:
+    srv = FakeServer()
+    guard = DomeGuard(client(srv))
+    cfg = {"configurable": {"thread_id": "s1"}}
+    guard.session(cfg)
+    srv.script = [httpx.Response(503, json={"error": {"code": "unavailable", "message": "x"}})] * 3
+    with pytest.raises(Exception):  # noqa: B017
+        guard.end(cfg)
+    assert guard.end(cfg) is not None
+
+
+def test_wrap_passes_config_by_keyword() -> None:
+    seen = []
+
+    def keyword_only(state, *, config):
+        seen.append(config)
+        return {}
+
+    node = DomeGuard(client(FakeServer())).wrap(keyword_only, name="n")
+    node({"messages": []}, {"configurable": {"thread_id": "s1"}})
+    assert seen == [{"configurable": {"thread_id": "s1"}}]
+
+
+def test_a_lost_response_is_reconciled_before_the_next_check() -> None:
+    srv = FakeServer()
+    s = client(srv, fail_mode="allow").start_session("s1")
+    srv.script = [httpx.ConnectError("lost")] * 3
+    assert s.check(pay()).degraded
+    srv.next_step = 1  # the server did apply the first event
+    assert s.check(pay()).allowed
+    assert [c[2]["step"] for c in srv.calls if c[1].endswith("/events")][-1] == 1
