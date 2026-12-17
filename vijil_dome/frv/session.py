@@ -21,12 +21,12 @@ FailMode = Literal["block", "allow"]
 Observer = Callable[[Event, Verdict], None]
 
 
-_current: contextvars.ContextVar[Any] = contextvars.ContextVar("dome_session", default=None)
+_current: contextvars.ContextVar[dict[int, Any] | None] = contextvars.ContextVar("dome_session", default=None)
 
 
-def current_session() -> Any:
-    """The session entered with ``with``/``async with`` in this context, or None."""
-    return _current.get()
+def current_session(transport: object) -> Any:
+    """The session entered with ``with``/``async with`` in this context for that client's transport, or None."""
+    return (_current.get() or {}).get(id(transport))
 
 
 def new_session_id() -> str:
@@ -122,7 +122,7 @@ class Session(_Base):
         return self.ended
 
     def __enter__(self) -> Session:
-        self._tokens.append(_current.set(self))
+        self._tokens.append(_current.set({**(_current.get() or {}), id(self._t): self}))
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:  # noqa: ANN001
@@ -201,7 +201,7 @@ class AsyncSession(_Base):
         return self.ended
 
     async def __aenter__(self) -> AsyncSession:
-        self._tokens.append(_current.set(self))
+        self._tokens.append(_current.set({**(_current.get() or {}), id(self._t): self}))
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:  # noqa: ANN001

@@ -88,7 +88,9 @@ class _Guard:
         stop = give_up or deny
 
         def route(state: State) -> str:
-            v = state.get(key) or {}
+            v = state.get(key)
+            if v is None:
+                raise RuntimeError(f"state has no {key!r} verdict; add it to the graph's state schema")
             decision = v.get("decision", "allow")
             if decision in ("allow", "observe"):
                 return allow

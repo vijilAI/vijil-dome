@@ -20,13 +20,22 @@ class NoActiveSession(DomeNormsError):
 
 
 class _Checkpoint:
-    def __init__(self, name: str, kind: str, sensors: Iterable[str], registry: SensorRegistry) -> None:
+    def __init__(self, name: str, kind: str, sensors: Iterable[str], registry: SensorRegistry, transport: object) -> None:
+        self._transport = transport
         if kind not in EVENT_KINDS:
             raise ValueError(f"kind must be one of {EVENT_KINDS}, got {kind!r}")
         self.name, self.kind, self.sensors = name, kind, tuple(dict.fromkeys(sensors))
         missing = [a for a in self.sensors if a not in registry]
         if missing:
             raise ValueError(f"checkpoint {name!r}: no sensor registered for AP(s) {', '.join(missing)}")
+
+    def _session(self, explicit: Any, scope: str) -> Any:
+        s = explicit or current_session(self._transport)
+        if s is None:
+            raise NoActiveSession(f"checkpoint {self.name!r}: pass session= or enter a session with `{scope}`")
+        if s._t is not self._transport:
+            raise ValueError(f"checkpoint {self.name!r} belongs to a different client than the session")
+        return s
 
     def _event(self, event: dict[str, Any] | None, name: str, fields: dict[str, Any]) -> Event:
         if event is not None:
@@ -44,9 +53,7 @@ class Checkpoint(_Checkpoint):
 
     def check(self, event: dict[str, Any] | None = None, name: str = "", *, session: Session | None = None, **fields: Any) -> Verdict:
         """Check an event here: ``cp.check(tool="pay", args={...})`` (``tool`` or ``name`` is the event's name)."""
-        s = session or current_session()
-        if s is None:
-            raise NoActiveSession(f"checkpoint {self.name!r}: pass session= or enter a session with `with`")
+        s = self._session(session, "with")
         name = name or fields.pop("tool", "") or ""
         return s.check(self._event(event, name, fields), sensors=self.sensors, checkpoint=self.name)
 
@@ -55,9 +62,7 @@ class AsyncCheckpoint(_Checkpoint):
     """A checkpoint for the async client."""
 
     async def check(self, event: dict[str, Any] | None = None, name: str = "", *, session: AsyncSession | None = None, **fields: Any) -> Verdict:
-        s = session or current_session()
-        if s is None:
-            raise NoActiveSession(f"checkpoint {self.name!r}: pass session= or enter a session with `async with`")
+        s = self._session(session, "async with")
         name = name or fields.pop("tool", "") or ""
         return await s.check(self._event(event, name, fields), sensors=self.sensors, checkpoint=self.name)
 

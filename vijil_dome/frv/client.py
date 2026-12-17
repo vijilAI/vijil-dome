@@ -43,7 +43,7 @@ class DomeNormsClient:
 
     def checkpoint(self, name: str, kind: str, sensors: Iterable[str]) -> cp.Checkpoint:
         """A named place that checks ``kind`` events with exactly these sensors (see ``frv.checkpoints``)."""
-        c = cp.Checkpoint(name, kind, sensors, self.sensors)
+        c = cp.Checkpoint(name, kind, sensors, self.sensors, self._t)
         self.checkpoints.append(c)
         return c
 
@@ -109,7 +109,7 @@ class AsyncDomeNormsClient:
 
     def checkpoint(self, name: str, kind: str, sensors: Iterable[str]) -> cp.AsyncCheckpoint:
         """A named place that checks ``kind`` events with exactly these sensors (see ``frv.checkpoints``)."""
-        c = cp.AsyncCheckpoint(name, kind, sensors, self.sensors)
+        c = cp.AsyncCheckpoint(name, kind, sensors, self.sensors, self._t)
         self.checkpoints.append(c)
         return c
 

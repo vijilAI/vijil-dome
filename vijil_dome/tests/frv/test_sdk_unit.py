@@ -566,3 +566,23 @@ def test_a_gateway_error_with_a_non_object_body_is_unavailable_not_a_crash() -> 
     s = client(srv, retries=0, fail_mode="allow").start_session("s1")
     srv.script = [httpx.Response(503, json={"error": "unavailable"})]
     assert s.check(pay()).degraded
+
+
+def test_a_checkpoint_checks_in_its_own_clients_session_not_a_nested_one() -> None:
+    outer_srv, inner_srv = FakeServer(), FakeServer()
+    outer, inner = client(outer_srv), client(inner_srv, enabled=False)
+    before_pay = outer.checkpoint("before_pay", "tool_call", ["is_pay"])
+    with outer.start_session("s1"), inner.start_session("s1"):
+        before_pay.check(tool="pay", args={"amount": 5})
+    assert [c for c in outer_srv.calls if c[1].endswith("/events")] and not inner_srv.calls
+
+
+def test_a_checkpoint_refuses_another_clients_session() -> None:
+    other = client(FakeServer()).start_session("s1")
+    with pytest.raises(ValueError, match="different client"):
+        client(FakeServer()).checkpoint("c", "tool_call", ["is_pay"]).check(tool="pay", args={"amount": 5}, session=other)
+
+
+def test_the_router_refuses_a_state_with_no_verdict() -> None:
+    with pytest.raises(RuntimeError, match="no 'dome' verdict"):
+        DomeGuard(client(FakeServer())).router(allow="tools", deny="refuse")({"messages": []})
