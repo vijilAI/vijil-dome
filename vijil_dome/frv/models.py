@@ -33,6 +33,8 @@ class Event(dict):
     def build(cls, kind: str, name: str = "", **fields: Any) -> Event:
         if kind not in EVENT_KINDS:
             raise ValueError(f"kind must be one of {EVENT_KINDS}, got {kind!r}")
+        if fields.get("type", kind) != kind:
+            raise ValueError(f"a {kind} event cannot carry type={fields['type']!r}")
         ev = cls(type=kind)
         if name:
             ev["tool" if kind in _TOOL_KINDS else "name"] = name

@@ -586,3 +586,11 @@ def test_a_checkpoint_refuses_another_clients_session() -> None:
 def test_the_router_refuses_a_state_with_no_verdict() -> None:
     with pytest.raises(RuntimeError, match="no 'dome' verdict"):
         DomeGuard(client(FakeServer())).router(allow="tools", deny="refuse")({"messages": []})
+
+
+def test_event_fields_cannot_change_the_events_kind() -> None:
+    c = client(FakeServer())
+    cp = c.checkpoint("before_pay", "tool_call", ["is_pay"])
+    with pytest.raises(ValueError, match="cannot carry type"):
+        cp.check(tool="pay", args={"amount": 5}, type="user_input", session=c.start_session("s1"))
+    assert Event.build("tool_call", "pay", type="tool_call")["type"] == "tool_call"
