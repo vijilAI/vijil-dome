@@ -470,7 +470,12 @@ def test_a_skipped_check_keeps_the_run_counts() -> None:
 
 def test_wrap_passes_the_run_config_to_a_node_that_asks_for_it() -> None:
     seen = []
-    node = DomeGuard(client(FakeServer())).wrap(lambda state, config: seen.append(config) or {}, name="n")
+
+    def remember(state, config):
+        seen.append(config)
+        return {}
+
+    node = DomeGuard(client(FakeServer())).wrap(remember, name="n")
     node({"messages": []}, {"configurable": {"thread_id": "s1"}})
     assert seen == [{"configurable": {"thread_id": "s1"}}]
 
