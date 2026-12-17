@@ -38,7 +38,7 @@ class FakeServer:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict]] = []
         self.next_step = 0
-        self.script: list[httpx.Response | Exception] = []  # consumed first, one per request
+        self.script: list[httpx.Response | BaseException] = []  # consumed first, one per request
         self.decision: dict = {"decision": "allow"}
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
@@ -46,7 +46,7 @@ class FakeServer:
         self.calls.append((req.method, req.url.path, body))
         if self.script:
             item = self.script.pop(0)
-            if isinstance(item, Exception):
+            if isinstance(item, BaseException):
                 raise item
             return item
         if req.method == "POST" and req.url.path == SESSION:
@@ -545,3 +545,24 @@ def test_a_lost_response_is_reconciled_before_the_next_check() -> None:
     srv.next_step = 1  # the server did apply the first event
     assert s.check(pay()).allowed
     assert [c[2]["step"] for c in srv.calls if c[1].endswith("/events")][-1] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_check_is_reconciled_before_the_next_one() -> None:
+    import asyncio
+
+    srv = FakeServer()
+    s = await aclient(srv).start_session("s1")
+    srv.script = [asyncio.CancelledError()]
+    with pytest.raises(asyncio.CancelledError):
+        await s.check(pay())
+    srv.next_step = 1  # the server applied the event before the caller was cancelled
+    assert (await s.check(pay())).allowed
+    assert srv.calls[-1][2]["step"] == 1
+
+
+def test_a_gateway_error_with_a_non_object_body_is_unavailable_not_a_crash() -> None:
+    srv = FakeServer()
+    s = client(srv, retries=0, fail_mode="allow").start_session("s1")
+    srv.script = [httpx.Response(503, json={"error": "unavailable"})]
+    assert s.check(pay()).degraded

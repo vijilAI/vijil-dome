@@ -228,6 +228,9 @@ class AsyncSession(_Base):
     async def _send(self, ev: Event, values: dict[str, Any]) -> Verdict:
         try:
             raw = await self._post_event(self._body(ev, values))
+        except asyncio.CancelledError:
+            self._delivery_unknown = True
+            raise
         except (ServerUnavailable, ApiError) as exc:
             if isinstance(exc, ApiError) and exc.status != 429:
                 raise

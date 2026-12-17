@@ -51,7 +51,8 @@ class Transport:
             data = {}
         if resp.status_code < 300:
             return data if isinstance(data, dict) else {}
-        err = data.get("error", {}) if isinstance(data, dict) else {}
+        err = data.get("error") if isinstance(data, dict) else None
+        err = err if isinstance(err, dict) else {}
         code, msg = err.get("code", "http_error"), err.get("message", resp.text[:200])
         cls = SessionEnded if code == "session_ended" else ApiError
         if resp.status_code in (502, 503, 504):
