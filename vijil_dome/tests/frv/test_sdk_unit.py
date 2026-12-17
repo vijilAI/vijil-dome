@@ -1,0 +1,437 @@
+"""SDK behaviour against a scripted fake of the norm server (httpx.MockTransport)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from vijil_dome.frv import (
+    ApiError,
+    DomeBlocked,
+    DomeNormsClient,
+    DomeSteered,
+    Event,
+    MissingSensors,
+    SensorRegistry,
+    ServerUnavailable,
+    load_sensors,
+)
+from vijil_dome.frv.langgraph import DomeGuard, steer_as_user_message
+
+BASE = "http://dome.test"
+SESSION = "/v1/agents/a1/sessions/s1"
+
+
+def registry() -> SensorRegistry:
+    r = SensorRegistry()
+    r.add("is_pay", lambda e: e.tool == "pay", on="tool_call")
+    r.add("big", lambda e: e.args["amount"] > 100, on="tool_call")
+    return r
+
+
+class FakeServer:
+    """Answers like the real server for the calls the SDK makes, and records them."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict]] = []
+        self.next_step = 0
+        self.script: list[httpx.Response | Exception] = []  # consumed first, one per request
+        self.decision: dict = {"decision": "allow"}
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content) if req.content else {}
+        self.calls.append((req.method, req.url.path, body))
+        if self.script:
+            item = self.script.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        if req.method == "POST" and req.url.path == SESSION:
+            return httpx.Response(201, json={"step": 0})
+        if req.method == "GET" and req.url.path == SESSION:
+            return httpx.Response(200, json={"step": self.next_step, "state_lost": False, "norms": []})
+        if req.url.path.endswith("/end"):
+            return httpx.Response(200, json={"state_lost": False, "norms": [{"policy": "p", "norm": "n", "outcome": "violated", "level": "", "final": True}]})
+        if body["step"] != self.next_step:
+            return httpx.Response(409, json={"error": {"code": "step_mismatch", "message": "x", "expected_step": self.next_step}})
+        self.next_step += 1
+        return httpx.Response(200, json={"step": body["step"], "decided_by": [], "norms": [], "state_lost": False, "steer": None, "handler": None, **self.decision})
+
+
+def client(server: FakeServer, **kw) -> DomeNormsClient:
+    return DomeNormsClient(BASE, "a1", registry(), http_client=httpx.Client(base_url=BASE, transport=httpx.MockTransport(server)), backoff=0, **kw)
+
+
+def pay(amount: int = 5) -> Event:
+    return Event.build("tool_call", "pay", args={"amount": amount})
+
+
+# -- sensors --------------------------------------------------------------------------------------------
+
+def test_sensors_report_true_false_and_failed() -> None:
+    r = SensorRegistry()
+    r.add("t", lambda e: True)
+    r.add("f", lambda e: False)
+    r.add("none", lambda e: None)
+    r.add("boom", lambda e: 1 / 0)
+    r.add("notbool", lambda e: "yes")
+    got = r.read(Event.build("user_input", "", content="hi"))
+    assert got == {"t": True, "f": False, "none": "failed", "boom": "failed", "notbool": "failed"}
+
+
+def test_sensors_only_run_on_their_event_kinds_and_get_history() -> None:
+    r = SensorRegistry()
+    r.add("later", lambda e, history: len(history) == 1, on="tool_result")
+    first = Event.build("tool_call", "x")
+    assert r.read(first) == {}
+    assert r.read(Event.build("tool_result", "x"), [first]) == {"later": True}
+
+
+def test_a_default_argument_is_not_history() -> None:
+    r = SensorRegistry()
+    r.add("a", lambda e, flag=True: flag)
+    assert r.read(Event.build("user_input")) == {"a": True}
+
+
+def test_load_sensors_reads_the_autoformalize_layout(tmp_path: Path) -> None:
+    (tmp_path / "sensors").mkdir()
+    (tmp_path / "sensors" / "is_pay.py").write_text("def is_pay(event, history):\n    return event.get('tool') == 'pay'\n")
+    (tmp_path / "sensors" / "unrelated.py").write_text("def unrelated(event, history):\n    return True\n")
+    (tmp_path / "policy.yaml").write_text(json.dumps({"aps": [{"name": "is_pay", "target": ["tool_call"]}]}))
+    r = load_sensors(tmp_path / "sensors", tmp_path / "policy.yaml")
+    assert r.names == ["is_pay"]
+    assert r["is_pay"].on == frozenset({"tool_call"})
+    assert r.read(pay()) == {"is_pay": True}
+
+
+def test_load_sensors_needs_a_function_named_like_the_ap(tmp_path: Path) -> None:
+    (tmp_path / "wrong.py").write_text("def other(event, history):\n    return True\n")
+    with pytest.raises(ImportError):
+        load_sensors(tmp_path)
+
+
+# -- sessions -------------------------------------------------------------------------------------------
+
+def test_a_session_starts_checks_and_ends() -> None:
+    srv = FakeServer()
+    with client(srv).start_session("s1") as s:
+        v = s.check(pay(500))
+        assert v.allowed and v.sensed == {"is_pay": True, "big": True}
+        assert s.check(pay(1)).step == 1
+    assert [c[:2] for c in srv.calls] == [("POST", SESSION), ("POST", SESSION + "/events"), ("POST", SESSION + "/events"), ("POST", SESSION + "/end")]
+    assert srv.calls[0][2] == {"aps": ["big", "is_pay"]}
+    assert srv.calls[1][2] == {"step": 0, "kind": "tool_call", "name": "pay", "aps": {"is_pay": True, "big": True}}
+    assert s.ended and [n.norm for n in s.ended.violations] == ["n"]
+
+
+def test_steer_and_deny() -> None:
+    srv = FakeServer()
+    s = client(srv).start_session("s1")
+    srv.decision = {"decision": "steer", "steer": {"message": "wait", "route": "ask", "by": [{"norm": "n"}]}}
+    v = s.check(pay())
+    assert v.steered and v.blocked and v.message == "wait" and v.route == "ask"
+    with pytest.raises(DomeSteered):
+        v.raise_if_blocked()
+    srv.decision = {"decision": "deny", "decided_by": [{"policy": "p", "norm": "r2", "decision": "deny"}]}
+    d = s.check(pay())
+    assert d.denied and "r2" in d.message
+    with pytest.raises(DomeBlocked):
+        d.raise_if_blocked()
+    srv.decision = {"decision": "observe"}
+    assert s.check(pay()).allowed
+
+
+def test_missing_sensors_are_named() -> None:
+    srv = FakeServer()
+    srv.script = [httpx.Response(422, json={"error": {"code": "missing_aps", "message": "x", "missing": ["other"]}})]
+    with pytest.raises(MissingSensors) as exc:
+        client(srv).start_session("s1")
+    assert exc.value.aps == ["other"]
+
+
+def test_a_dropped_response_is_retried_with_the_same_step() -> None:
+    srv = FakeServer()
+    s = client(srv, retries=2).start_session("s1")
+    srv.script = [httpx.ConnectError("reset"), httpx.Response(503, json={})]
+    assert s.check(pay()).allowed
+    sent = [c[2]["step"] for c in srv.calls if c[1].endswith("/events")]
+    assert sent == [0, 0, 0]
+
+
+@pytest.mark.parametrize(("mode", "decision"), [("block", "deny"), ("allow", "allow")])
+def test_fail_mode_when_the_server_is_down(mode: str, decision: str) -> None:
+    srv = FakeServer()
+    s = client(srv, retries=1, fail_mode=mode).start_session("s1")
+    srv.script = [httpx.ConnectError("down")] * 2
+    v = s.check(pay())
+    assert v.decision == decision and v.degraded and "could not be reached" in v.message
+
+
+def test_the_step_resyncs_after_an_event_the_server_applied_but_never_answered() -> None:
+    srv = FakeServer()
+    s = client(srv, retries=0, fail_mode="block").start_session("s1")
+    srv.next_step = 1  # the server applied step 0; we never heard
+    srv.script = [httpx.ConnectError("lost")]
+    assert s.check(pay()).denied  # fail closed for the event we could not confirm
+    assert s.check(pay()).allowed  # the next one resyncs to the server's step
+    assert srv.calls[-1][2]["step"] == 1
+
+
+def test_a_server_that_lost_a_fresh_session_gets_it_started_again() -> None:
+    srv = FakeServer()
+    s = client(srv).start_session("s1")
+    srv.script = [httpx.Response(404, json={"error": {"code": "session_not_started", "message": "x"}}), httpx.Response(201, json={"step": 0})]
+    assert s.check(pay()).allowed
+
+
+def test_a_client_error_is_raised_not_hidden() -> None:
+    srv = FakeServer()
+    s = client(srv).start_session("s1")
+    srv.script = [httpx.Response(422, json={"error": {"code": "unknown_ap", "message": "x"}})]
+    with pytest.raises(ApiError):
+        s.check(pay())
+
+
+def test_dome_off_checks_nothing() -> None:
+    srv = FakeServer()
+    with client(srv, enabled=False).start_session("s1") as s:
+        v = s.check(pay())
+    assert v.allowed and v.bypassed and srv.calls == []
+
+
+def test_observers_see_every_check_and_cannot_break_it() -> None:
+    srv = FakeServer()
+    c = client(srv)
+    seen = []
+    c.observe(lambda e, v: seen.append((e.name, v.decision)))
+    c.observe(lambda e, v: 1 / 0)
+    assert c.start_session("s1").check(pay()).allowed
+    assert seen == [("pay", "allow")]
+
+
+# -- langgraph glue -------------------------------------------------------------------------------------
+
+def test_guard_node_and_router() -> None:
+    srv = FakeServer()
+    guard = DomeGuard(client(srv))
+    node = guard.node(lambda state: pay(), on_steer=steer_as_user_message)
+    router = guard.router(allow="tools", steer="agent", routes={"ask": "asker"}, deny="refuse")
+    cfg = {"configurable": {"thread_id": "s1"}}
+
+    out = node({}, cfg)
+    assert router(out) == "tools"
+    srv.decision = {"decision": "steer", "steer": {"message": "wait", "route": ""}}
+    out = node({}, cfg)
+    assert router(out) == "agent" and out["messages"] == [("user", "[Policy] wait")]
+    srv.decision = {"decision": "steer", "steer": {"message": "wait", "route": "ask"}}
+    assert router(node({}, cfg)) == "asker"
+    srv.decision = {"decision": "deny"}
+    assert router(node({}, cfg)) == "refuse"
+    assert guard.end(cfg).violations and guard.end(cfg) is None
+
+
+def test_guard_skips_when_there_is_nothing_to_check() -> None:
+    srv = FakeServer()
+    guard = DomeGuard(client(srv))
+    assert guard.node(lambda s: None)({}, None)["dome"]["decision"] == "allow"
+    assert srv.calls == []
+
+
+def test_a_router_without_a_deny_target_refuses_to_guess() -> None:
+    with pytest.raises(RuntimeError):
+        DomeGuard(client(FakeServer())).router(allow="a")({"dome": {"decision": "deny"}})
+
+
+def test_unreachable_server_is_an_error_at_start() -> None:
+    srv = FakeServer()
+    srv.script = [httpx.ConnectError("down")] * 3
+    with pytest.raises(ServerUnavailable):
+        client(srv, retries=2).start_session("s1")
+
+
+# -- async ----------------------------------------------------------------------------------------------
+
+from vijil_dome.frv import AsyncDomeNormsClient  # noqa: E402
+from vijil_dome.frv.langgraph import AsyncDomeGuard, steer_as_tool_message  # noqa: E402
+
+
+def aclient(server: FakeServer, sensors: SensorRegistry | None = None, **kw) -> AsyncDomeNormsClient:
+    http = httpx.AsyncClient(base_url=BASE, transport=httpx.MockTransport(server))
+    return AsyncDomeNormsClient(BASE, "a1", sensors or registry(), http_client=http, backoff=0, **kw)
+
+
+@pytest.mark.asyncio
+async def test_async_session_checks_and_ends() -> None:
+    srv = FakeServer()
+    async with aclient(srv) as dome, await dome.start_session("s1") as s:
+        assert (await s.check(pay(500))).sensed == {"is_pay": True, "big": True}
+        srv.decision = {"decision": "steer", "steer": {"message": "wait", "route": "r"}}
+        v = await s.check("tool_call", "pay", args={"amount": 1})
+        assert v.steered and v.route == "r"
+    assert s.ended and [c[2].get("step") for c in srv.calls if c[1].endswith("/events")] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_async_sensors_may_be_coroutines_and_run_together() -> None:
+    r = SensorRegistry()
+
+    async def slow(event):
+        return event.tool == "pay"
+
+    r.add("slow", slow, on="tool_call")
+    r.add("fast", lambda e: True, on="tool_call")
+    assert await r.aread(pay()) == {"slow": True, "fast": True}
+    assert r.read(pay())["slow"] == "failed"  # the sync reader cannot await
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "decision"), [("block", "deny"), ("allow", "allow")])
+async def test_async_retries_and_fail_mode(mode: str, decision: str) -> None:
+    srv = FakeServer()
+    s = await aclient(srv, retries=1, fail_mode=mode).start_session("s1")
+    srv.script = [httpx.ConnectError("down"), httpx.Response(503, json={})]
+    v = await s.check(pay())
+    assert v.decision == decision and v.degraded
+    srv.script = [httpx.ConnectError("blip")]
+    assert (await s.check(pay())).allowed and not (await s.check(pay())).degraded
+
+
+@pytest.mark.asyncio
+async def test_async_missing_sensors_and_resync() -> None:
+    srv = FakeServer()
+    srv.script = [httpx.Response(422, json={"error": {"code": "missing_aps", "message": "x", "missing": ["z"]}})]
+    with pytest.raises(MissingSensors):
+        await aclient(srv).start_session("s1")
+    s = await aclient(srv, retries=0).start_session("s1")
+    srv.next_step = 1
+    assert (await s.check(pay())).allowed  # step 0 is stale: the SDK reads the server's step and resends
+    assert srv.calls[-1][2]["step"] == 1
+
+
+@pytest.mark.asyncio
+async def test_async_guard_node_and_steer_cap() -> None:
+    srv = FakeServer()
+    guard = AsyncDomeGuard(aclient(srv))
+    node = guard.node(lambda s: pay(), on_steer=steer_as_tool_message)
+    router = guard.router(allow="tools", steer="agent", deny="refuse", max_steers=2)
+    cfg = {"configurable": {"thread_id": "s1"}}
+    from langchain_core.messages import AIMessage
+
+    state: dict = {"messages": [AIMessage("", tool_calls=[{"name": "pay", "args": {}, "id": "c1"}])]}
+    assert router(await node(state, cfg)) == "tools"
+    srv.decision = {"decision": "steer", "steer": {"message": "wait"}}
+    seen = []
+    for _ in range(3):
+        out = await node(state, cfg)
+        state["dome"] = out["dome"]
+        seen.append(router(state))
+        assert out["messages"][0].tool_call_id == "c1" and out["messages"][0].content == "[Policy] wait"
+    assert seen == ["agent", "agent", "refuse"]  # the third steer in a run is over the cap
+    assert (await guard.end(cfg)) is not None
+
+
+# -- placement: checkpoints, guard decorator, coverage, wrap --------------------------------------------
+
+from vijil_dome.frv import NoActiveSession  # noqa: E402
+
+
+def sent(srv: FakeServer) -> list[dict]:
+    return [b for m, p, b in srv.calls if p.endswith("/events")]
+
+
+def test_a_checkpoint_runs_only_its_sensors() -> None:
+    srv = FakeServer()
+    c = client(srv)
+    only_pay = c.checkpoint("before_pay", "tool_call", ["is_pay"])
+    with c.start_session("s1") as s:
+        v = only_pay.check(pay(), session=s)
+    assert v.checkpoint == "before_pay" and list(v.sensed) == ["is_pay"]
+    assert sent(srv)[0]["aps"] == {"is_pay": True}
+
+
+def test_a_checkpoint_rejects_unknown_sensors_and_kinds() -> None:
+    c = client(FakeServer())
+    with pytest.raises(ValueError):
+        c.checkpoint("x", "tool_call", ["nope"])
+    with pytest.raises(ValueError):
+        c.checkpoint("x", "bogus", [])
+
+
+def test_a_checkpoint_with_no_sensors_still_sends_its_event() -> None:
+    srv = FakeServer()
+    c = client(srv)
+    with c.start_session("s1") as s:
+        c.checkpoint("quiet", "tool_call", []).check(pay(), session=s)
+    assert len(sent(srv)) == 1 and sent(srv)[0]["aps"] == {}
+
+
+def test_a_checkpoint_uses_the_active_session_or_says_there_is_none() -> None:
+    srv = FakeServer()
+    c = client(srv)
+    cp = c.checkpoint("cp", "tool_call", ["is_pay"])
+    with pytest.raises(NoActiveSession):
+        cp.check(pay())
+    with c.start_session("s1"):
+        assert cp.check(pay()).checkpoint == "cp"
+
+
+def test_guard_decorator_checks_before_and_after_and_skips_a_blocked_call() -> None:
+    srv = FakeServer()
+    c = client(srv)
+    ran: list[int] = []
+
+    @c.guard(before=c.checkpoint("b", "tool_call", ["is_pay"]), name="pay", event=lambda amount: {"tool": "pay", "args": {"amount": amount}})
+    def do_pay(amount: int) -> dict:
+        ran.append(amount)
+        return {"ok": True}
+
+    with c.start_session("s1"):
+        assert do_pay(5) == {"ok": True}
+        srv.decision = {"decision": "deny"}
+        with pytest.raises(DomeBlocked):
+            do_pay(6)
+    assert ran == [5]
+
+
+def test_coverage_names_where_each_fact_is_sensed_and_what_is_missing(tmp_path: Path) -> None:
+    pol = tmp_path / "policy.yaml"
+    pol.write_text("aps:\n- {name: is_pay, role: acts, target: [tool_call]}\n- {name: big, role: acts, target: [tool_call]}\nnorms: []\n")
+    c = client(FakeServer())
+    c.checkpoint("only_pay", "tool_call", ["is_pay"])
+    cov = c.coverage(pol)
+    assert cov.placements == {"is_pay": ["only_pay"], "big": []} and cov.gaps == [("big", "tool_call")] and not cov.complete
+
+
+def test_wrap_places_sensors_on_a_node_and_holds_back_a_blocked_call() -> None:
+    from langchain_core.messages import AIMessage
+
+    srv = FakeServer()
+    c = client(srv)
+    guard = DomeGuard(c)
+    ran: list[int] = []
+
+    def tool_node(state):
+        ran.append(1)
+        return {"messages": [("tool", "done")]}
+
+    node = guard.wrap(
+        tool_node, name="pay", before=c.checkpoint("before_pay", "tool_call", ["is_pay"]),
+        before_event=lambda s: pay(),
+    )
+    assert guard.placements() == [{"node": "pay", "phase": "before", "checkpoint": "before_pay", "kind": "tool_call", "sensors": ["is_pay"]}]
+    state = {"messages": [AIMessage("", tool_calls=[{"name": "pay", "args": {}, "id": "c1"}])]}
+    cfg = {"configurable": {"thread_id": "s1"}}
+    out = node(state, cfg)
+    assert ran == [1] and out["dome"]["checkpoint"] == "before_pay"
+    srv.decision = {"decision": "steer", "steer": {"message": "wait"}}
+    out = node(state, cfg)
+    assert ran == [1] and out["messages"][0].content == "[Policy] wait" and out["dome"]["blocks"] == 1
+
+
+def test_router_gives_up_after_max_blocks_counting_denies_too() -> None:
+    router = DomeGuard(client(FakeServer())).router(allow="t", steer="a", deny="a", max_blocks=2, give_up="stop")
+    assert router({"dome": {"decision": "deny", "blocks": 2}}) == "a"
+    assert router({"dome": {"decision": "deny", "blocks": 3}}) == "stop"

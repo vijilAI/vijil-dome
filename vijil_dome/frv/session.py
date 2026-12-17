@@ -1,0 +1,238 @@
+"""A session: one conversation's events, checked against the policy as it goes."""
+
+from __future__ import annotations
+
+import contextvars
+import logging
+import uuid
+from collections.abc import Callable, Iterable
+from dataclasses import replace
+from typing import Any, Literal
+
+from vijil_dome.frv.errors import ApiError, MissingSensors, ServerUnavailable
+from vijil_dome.frv.models import Ended, Event, Verdict
+from vijil_dome.frv.sensors import SensorRegistry
+from vijil_dome.frv.transport import AsyncTransport, Transport
+
+logger = logging.getLogger(__name__)
+FailMode = Literal["block", "allow"]
+Observer = Callable[[Event, Verdict], None]
+
+
+_current: contextvars.ContextVar[Any] = contextvars.ContextVar("dome_session", default=None)
+
+
+def current_session() -> Any:
+    """The session entered with ``with``/``async with`` in this context, or None."""
+    return _current.get()
+
+
+def new_session_id() -> str:
+    return "s-" + uuid.uuid4().hex[:16]
+
+
+class _Base:
+    def __init__(self, agent_id: str, session_id: str, sensors: SensorRegistry, *, fail_mode: FailMode, enabled: bool,
+                 observers: list[Observer]) -> None:
+        self.agent_id, self.session_id = agent_id, session_id
+        self._sensors, self._fail_mode, self._enabled, self._observers = sensors, fail_mode, enabled, observers
+        self._step = 0
+        self._history: list[Event] = []
+        self.ended: Ended | None = None
+        self._tokens: list[contextvars.Token] = []
+
+    @property
+    def _path(self) -> str:
+        return f"/v1/agents/{self.agent_id}/sessions/{self.session_id}"
+
+    @property
+    def step(self) -> int:
+        """The step the next event will carry."""
+        return self._step
+
+    @staticmethod
+    def _event(event: Event | dict[str, Any] | str, name: str, fields: dict[str, Any]) -> Event:
+        if isinstance(event, str):
+            return Event.build(event, name, **fields)
+        ev = Event(event)
+        if "type" not in ev:
+            raise ValueError("an event dict needs a 'type' key")
+        return ev
+
+    def _recent(self) -> list[Event]:
+        return self._history[-self._sensors.history:] if self._sensors.history else []
+
+    def _remember(self, ev: Event) -> None:
+        if self._sensors.history:
+            self._history.append(ev)
+            del self._history[: -self._sensors.history]
+
+    @staticmethod
+    def _body(ev: Event, values: dict[str, Any]) -> dict[str, Any]:
+        return {"kind": ev["type"], "name": ev.name, "aps": values}
+
+    @staticmethod
+    def _start_error(exc: ApiError) -> Exception:
+        if exc.code == "missing_aps":
+            return MissingSensors(exc.body.get("missing", []))
+        return exc
+
+    def _unavailable(self, exc: Exception, values: dict[str, Any]) -> Verdict:
+        reason = f"Dome could not be reached ({exc})"
+        if self._fail_mode == "allow":
+            logger.warning("%s; fail_mode=allow, letting the event through", reason)
+            return Verdict("allow", sensed=values, degraded=True, reason=reason)
+        logger.error("%s; fail_mode=block, denying the event", reason)
+        return Verdict("deny", sensed=values, degraded=True, reason=reason)
+
+    def _notify(self, ev: Event, verdict: Verdict) -> None:
+        for fn in self._observers:
+            try:
+                fn(ev, verdict)
+            except Exception:  # noqa: BLE001 -- an observer must never change a decision
+                logger.warning("a dome observer raised", exc_info=True)
+
+
+class Session(_Base):
+    """A conversation on the sync client; use as a context manager to end it."""
+
+    def __init__(self, transport: Transport, *args: Any, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self._t = transport
+
+    def start(self) -> Session:
+        """Start the session on the server. Starting a live session again with the same sensors resumes it."""
+        if not self._enabled:
+            return self
+        try:
+            self._t.request("POST", self._path, {"aps": self._sensors.names})
+        except ApiError as exc:
+            raise self._start_error(exc) from exc
+        return self
+
+    def end(self) -> Ended:
+        """End the session and return every norm's final verdict. Ending twice returns the same verdicts."""
+        if self.ended is None:
+            self.ended = Ended.from_wire(self._t.request("POST", self._path + "/end")) if self._enabled else Ended(())
+        return self.ended
+
+    def __enter__(self) -> Session:
+        self._tokens.append(_current.set(self))
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:  # noqa: ANN001
+        _current.reset(self._tokens.pop())
+        try:
+            self.end()
+        except Exception:  # noqa: BLE001 -- do not hide the body's own exception behind a failed end
+            logger.warning("could not end dome session %s", self.session_id, exc_info=True)
+
+    def check(self, event: Event | dict[str, Any] | str, name: str = "", *, sensors: Iterable[str] | None = None,
+              checkpoint: str = "", **fields: Any) -> Verdict:
+        """Sense the event, send it, and return the decision; act only if ``verdict.allowed``."""
+        ev = self._event(event, name, fields)
+        if not self._enabled:
+            verdict = Verdict("allow", bypassed=True, checkpoint=checkpoint)
+        else:
+            values = self._sensors.read(ev, self._recent(), sensors)
+            verdict = replace(self._send(ev, values), checkpoint=checkpoint)
+            self._remember(ev)
+        self._notify(ev, verdict)
+        return verdict
+
+    def _send(self, ev: Event, values: dict[str, Any]) -> Verdict:
+        try:
+            raw = self._post_event(self._body(ev, values))
+        except (ServerUnavailable, ApiError) as exc:
+            if isinstance(exc, ApiError) and exc.status != 429:
+                raise
+            return self._unavailable(exc, values)
+        self._step = raw["step"] + 1
+        return Verdict.from_wire(raw, values)
+
+    def _post_event(self, body: dict[str, Any]) -> dict[str, Any]:
+        for attempt in range(2):
+            try:
+                return self._t.request("POST", self._path + "/events", {"step": self._step, **body})
+            except ApiError as exc:
+                if attempt:
+                    raise
+                if exc.code in ("step_mismatch", "step_conflict"):
+                    # An earlier event we never heard back about was applied. Take the server's step.
+                    self._step = self._t.request("GET", self._path)["step"]
+                elif exc.code == "session_not_started":
+                    self.start()  # the server lost a session that had decided nothing yet
+                else:
+                    raise
+        raise AssertionError("unreachable")
+
+
+class AsyncSession(_Base):
+    """:class:`Session` for the async client."""
+
+    def __init__(self, transport: AsyncTransport, *args: Any, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self._t = transport
+
+    async def start(self) -> AsyncSession:
+        if not self._enabled:
+            return self
+        try:
+            await self._t.request("POST", self._path, {"aps": self._sensors.names})
+        except ApiError as exc:
+            raise self._start_error(exc) from exc
+        return self
+
+    async def end(self) -> Ended:
+        if self.ended is None:
+            self.ended = Ended.from_wire(await self._t.request("POST", self._path + "/end")) if self._enabled else Ended(())
+        return self.ended
+
+    async def __aenter__(self) -> AsyncSession:
+        self._tokens.append(_current.set(self))
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:  # noqa: ANN001
+        _current.reset(self._tokens.pop())
+        try:
+            await self.end()
+        except Exception:  # noqa: BLE001
+            logger.warning("could not end dome session %s", self.session_id, exc_info=True)
+
+    async def check(self, event: Event | dict[str, Any] | str, name: str = "", *, sensors: Iterable[str] | None = None,
+                    checkpoint: str = "", **fields: Any) -> Verdict:
+        """Like :meth:`Session.check`. Sensors may be ``async``; they run together."""
+        ev = self._event(event, name, fields)
+        if not self._enabled:
+            verdict = Verdict("allow", bypassed=True, checkpoint=checkpoint)
+        else:
+            values = await self._sensors.aread(ev, self._recent(), sensors)
+            verdict = replace(await self._send(ev, values), checkpoint=checkpoint)
+            self._remember(ev)
+        self._notify(ev, verdict)
+        return verdict
+
+    async def _send(self, ev: Event, values: dict[str, Any]) -> Verdict:
+        try:
+            raw = await self._post_event(self._body(ev, values))
+        except (ServerUnavailable, ApiError) as exc:
+            if isinstance(exc, ApiError) and exc.status != 429:
+                raise
+            return self._unavailable(exc, values)
+        self._step = raw["step"] + 1
+        return Verdict.from_wire(raw, values)
+
+    async def _post_event(self, body: dict[str, Any]) -> dict[str, Any]:
+        for attempt in range(2):
+            try:
+                return await self._t.request("POST", self._path + "/events", {"step": self._step, **body})
+            except ApiError as exc:
+                if attempt:
+                    raise
+                if exc.code in ("step_mismatch", "step_conflict"):
+                    self._step = (await self._t.request("GET", self._path))["step"]
+                elif exc.code == "session_not_started":
+                    await self.start()
+                else:
+                    raise
+        raise AssertionError("unreachable")

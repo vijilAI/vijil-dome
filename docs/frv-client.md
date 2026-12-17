@@ -1,0 +1,152 @@
+# Formal runtime verification client (`vijil_dome.frv`)
+
+Your agent does something; Dome says whether that keeps it **on policy**. The policy is a set of temporal
+norms (compiled from your written policy by the autoformalization skill). The Go norm server holds each
+session's state and steps the norms. Your code only does what the server cannot: it *senses facts* about
+what the agent is doing and *acts on the answer*.
+
+```
+agent code ── event ──► sensors (your code) ── facts ──► Go norm server ── decision ──► agent code
+                                                        (session state, norms)        allow / steer / deny
+```
+
+## 1. Write sensors
+
+A norm is about atomic propositions (APs) such as `agent_calls_release_hold`. Write one function per AP and
+label it with the AP's name. It gets the event (a dict) and, if it takes a second argument, the session's
+earlier events. Return `True`, `False`, or `None` for "cannot tell".
+
+```python
+from vijil_dome.frv import SensorRegistry
+
+sensors = SensorRegistry()
+
+@sensors.sensor("agent_calls_release_hold", on="tool_call")
+def agent_calls_release_hold(event):
+    return event.tool == "release_hold"          # event is a dict: event["tool"] works too
+
+@sensors.sensor("close_without_log", on="tool_call")
+def close_without_log(event, history):
+    return event.tool == "close_case" and not any(e.get("tool") == "log_release" for e in history)
+```
+
+`None` or an exception is reported as **failed**, never as false. What a failed sensor does is the policy's
+`on_error`; by default the norms that read it deny (fail closed).
+
+Sensors written by the autoformalization skill already have this shape. Load a whole folder:
+
+```python
+from vijil_dome.frv import load_sensors
+sensors = load_sensors("policy/sensors", "policy/policy.yaml")   # runs the files: review them first
+```
+
+## 2. Start a session, check events
+
+```python
+from vijil_dome.frv import DomeNormsClient
+
+dome = DomeNormsClient("https://dome.example.com", "my-agent", sensors, api_key=None, fail_mode="block")
+
+with dome.start_session() as session:                       # ends the session on exit
+    v = session.check("tool_call", "release_hold", args={"reservation_id": "R1"}, snapshot={...})
+    if v.allowed:       # allow, or observe (a warn-mode norm fired)
+        run_the_tool()
+    elif v.steered:     # held back; v.message says what to tell the agent, v.route is the policy's hint
+        ...
+    else:               # denied
+        ...
+print(session.ended.violations)                              # norms that ended violated
+```
+
+* One `check` per event, **before** the action runs. Kinds: `user_input`, `llm_output`, `tool_call`,
+  `tool_result`, `final_response`. Pass a kind and name, or an event dict with a `type` key.
+* The event carries whatever your sensors need (a snapshot, a user id). **Only AP values are sent to the
+  server, never the event.**
+* `Verdict` has `decision`, `allowed`, `steered`, `denied`, `message`, `route`, `decided_by`, `norms`,
+  `sensed` (what each sensor said), `state_lost`, `degraded`. `v.raise_if_blocked()` raises `DomeSteered` or
+  `DomeBlocked` if you prefer exceptions.
+* Steps are numbered by the SDK. A retry resends the same step, so a lost response never counts an event
+  twice. After an outage the SDK reads the server's step and carries on.
+* If the server cannot be reached, `fail_mode="block"` denies the event and `"allow"` lets it through
+  (`v.degraded` is then true). Choose per agent.
+* `enabled=False` switches Dome off entirely (nothing sensed or sent), to compare behaviour.
+* `dome.observe(fn)` calls `fn(event, verdict)` after every check, for logs and traces.
+
+## 3. Steering
+
+When a norm says *steer*, the event does not happen and the agent is told why. **You decide where it goes
+next**: back to the LLM with the message, to a human, to another node. In LangGraph:
+
+```python
+from vijil_dome.frv.langgraph import DomeGuard, steer_as_user_message
+
+guard = DomeGuard(dome)                                      # one Dome session per graph thread_id
+g.add_node("dome_tool", guard.node(tool_call_event, on_steer=steer_as_user_message))
+g.add_conditional_edges("dome_tool", guard.router(
+    allow="tools",                                           # run the tool
+    steer="agent",                                           # default: the LLM reads the message, tries again
+    routes={"ask_supervisor": "human"},                      # the policy author's route names -> your nodes
+    deny="refuse"))
+...
+guard.end(config)                                            # when the conversation is over
+```
+
+`tool_call_event(state)` returns the event to check (or `None` to skip).
+
+## Putting sensors where they matter
+
+`session.check(event)` runs every sensor registered for the event's kind. That is right for a small agent. In a
+larger one, facts belong at different places (the pending call, a tool's result, the final answer), and a fact that
+is not sensed at an event reads false there. A **checkpoint** names the sensors for one place:
+
+```python
+before_pay = dome.checkpoint("before_pay", "tool_call", sensors=["pay", "pay_bad"])   # unknown names raise
+before_pay.check(tool="pay", args={"amount": 5})          # runs only those two sensors, on the active session
+```
+
+Any framework: `@dome.guard(before=before_pay, after=after_pay)` wraps a sync or async function. The call is checked
+first and a held-back call never runs; `on_block(verdict)` decides what the caller gets (default: raise
+`DomeSteered` or `DomeBlocked`). A checkpoint uses the session entered with `with dome.start_session(...)`, or pass
+`session=`.
+
+LangGraph: `guard.wrap(node_fn, before=cp, after=cp2, before_event=to_call, after_event=to_result)` installs
+checkpoints on a node; `guard.node(to_event, checkpoint=cp)` makes a separate guard node. `guard.placements()` lists
+what is where, and `guard.router(..., max_steers=, max_blocks=, give_up=)` ends a run that keeps being held back.
+
+`dome.coverage(policy_yaml)` checks the checkpoints against the policy: which checkpoint senses each fact, and which
+facts are read on an event kind that nothing senses. Custom sensors need no extra mechanism: register a function with
+`@registry.sensor("ap", on="tool_call")`. A step that is not a tool call is sent as one of the five event kinds with
+whatever fields you like.
+
+## Async
+
+`AsyncDomeNormsClient` and `AsyncSession` take the same arguments and behave the same. Sensors may be
+`async def` (call a database or a model); they run together.
+
+```python
+from vijil_dome.frv import AsyncDomeNormsClient
+
+async with AsyncDomeNormsClient(url, "my-agent", sensors) as dome:
+    async with await dome.start_session() as session:
+        verdict = await session.check("tool_call", "pay", args={"amount": 5})
+```
+
+For an async graph use `AsyncDomeGuard` (same `node` and `router`; `await guard.end(config)`).
+
+## Steering is the only response
+
+There are no handlers or replacement actions: a steer holds the event back and tells the agent why, and the
+agent chooses what to do next. With a chat model, `steer_as_tool_message` answers the pending tool call with
+the message so the model reads it as the tool's result. `router(max_steers=3)` stops an agent that keeps
+retrying a held-back action by sending it to `deny` instead.
+
+## Errors
+
+`ServerUnavailable` (after retries), `ApiError` (`.code`, `.status`; e.g. `session_ended`),
+`MissingSensors` (the policy reads APs you have no sensor for; `.aps` lists them), `DomeBlocked`,
+`DomeSteered`.
+
+## Not here yet
+
+Other framework glue (ADK, Strands, MCP); caller auth (the server does not check callers yet); server-side
+`match` sensors (a policy that uses one is refused at session start); a sensor-identity hash.
