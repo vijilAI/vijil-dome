@@ -23,6 +23,12 @@ class Event(dict):
         v = self.get("tool") if self["type"] in _TOOL_KINDS else self.get("name")
         return v if isinstance(v, str) else ""
 
+    @property
+    def agent(self) -> str:
+        """The agent that produced the event, or ``""`` when the adapter or caller did not say."""
+        v = self.get("agent")
+        return v if isinstance(v, str) else ""
+
     def __getattr__(self, key: str) -> Any:
         try:
             return self[key]

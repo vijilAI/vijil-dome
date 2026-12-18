@@ -141,6 +141,42 @@ agent chooses what to do next. With a chat model, `steer_as_tool_message` answer
 the message so the model reads it as the tool's result. `router(max_steers=3)` stops an agent that keeps
 retrying a held-back action by sending it to `deny` instead.
 
+## Strands and Google ADK
+
+Both frameworks run callbacks around the model and tools, so the guard is installed once instead of per node. Say where each checkpoint runs with `Placements`, then pass the adapter to the agent.
+
+```python
+from vijil_dome.frv.hooks import Placement, Placements
+
+cp = client.checkpoint
+placements = Placements(
+    user_input=cp("user", "user_input", ["asks_for_refund"]),
+    final_response=cp("reply", "final_response", []),
+    tool=Placement(before=cp("before_tool", "tool_call", ["is_payment"]), after=cp("after_tool", "tool_result", [])),
+)
+
+# Strands
+from vijil_dome.frv.strands import DomeIntervention
+agent = Agent(model=model, tools=tools, interventions=[DomeIntervention(client, placements)])
+
+# Google ADK
+from vijil_dome.frv.adk import DomePlugin
+app = App(name="shop", root_agent=root, plugins=[DomePlugin(client, placements)])
+```
+
+| | Strands (`DomeIntervention`) | ADK (`DomePlugin`) |
+|---|---|---|
+| Session | one per handler, or `conversation=` | the ADK session id |
+| Blocked user message | run is denied | the root agent returns the policy message |
+| Blocked tool call | tool is not run, the model is told why | tool is not run, the policy message is its result |
+| Blocked tool result | replaced by an error result | replaced by an error result |
+| Steered reply | model retried with the guidance (`max_reply_retries`), then replaced | replaced |
+| Denied reply | replaced | replaced |
+
+Every event carries `agent`, the name of the agent that produced it (Strands `Agent(name=...)`, the ADK agent's name; for LangGraph pass `agent=` to `guard.node` and `guard.wrap`; for your own checks pass `agent=` to `check`). Sensors read it as `event.agent`, so one policy can tell several agents apart. It is not sent to the server: a norm sees only the facts your sensors derive from it. Several agents given the same `conversation` share one Dome session.
+
+ADK wraps a tool's non-dict return as `{"result": value}`; pass `unwrap_result=True` so sensors read the bare value. Call `await handler.end()` (Strands) or `await plugin.end(session_id)` (ADK) when the conversation is over.
+
 ## Errors
 
 `ServerUnavailable` (after retries), `ApiError` (`.code`, `.status`; e.g. `session_ended`),

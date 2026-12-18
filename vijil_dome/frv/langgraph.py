@@ -39,6 +39,11 @@ def steer_as_tool_message(verdict: Verdict, state: State) -> dict[str, Any]:
     return {"messages": [ToolMessage(f"[Policy] {verdict.message}", tool_call_id=c["id"], status="error") for c in calls]}
 
 
+def tagged(event: Any, agent: str | None) -> Any:
+    """``event`` with the agent that produced it, unless it already names one."""
+    return {**event, "agent": agent} if agent and event is not None and "agent" not in event else event
+
+
 def _config_caller(fn: Callable[..., Any]) -> Callable[[State, Any], Any]:
     param = inspect.signature(fn).parameters.get("config")
     if param is None:
@@ -171,7 +176,7 @@ class DomeGuard(_Guard):
             self._sessions.pop(thread, None)
         return ended
 
-    def node(self, to_event: ToEvent, *, checkpoint: Any = None, name: str = "dome", key: str = "dome",
+    def node(self, to_event: ToEvent, *, checkpoint: Any = None, name: str = "dome", key: str = "dome", agent: str | None = None,
              on_steer: Callable[[Verdict, State], dict[str, Any]] | None = None) -> Callable[..., dict[str, Any]]:
         """A node that checks ``to_event(state)`` (None skips) and writes the verdict to ``state[key]``."""
         if checkpoint is not None:
@@ -179,7 +184,7 @@ class DomeGuard(_Guard):
 
         # LangGraph passes the run config only to a parameter named `config`.
         def dome_node(state, config=None):  # noqa: ANN001, ANN202
-            event = to_event(state)
+            event = tagged(to_event(state), agent)
             if event is None:
                 return self._update(Verdict("allow"), state, key, checked=False)
             session = self.session(config)
@@ -189,7 +194,7 @@ class DomeGuard(_Guard):
         return dome_node
 
     def wrap(self, fn: Callable[..., Any], *, before: Any = None, after: Any = None, before_event: ToEvent | None = None,
-             after_event: Callable[[State, Any], Any] | None = None, name: str | None = None, key: str = "dome",
+             after_event: Callable[[State, Any], Any] | None = None, name: str | None = None, key: str = "dome", agent: str | None = None,
              on_block: Callable[[Verdict, State], dict[str, Any]] | None = None) -> Callable[..., dict[str, Any]]:
         """Check the pending call before ``fn`` and its update after; a held-back check drops ``fn``'s result."""
         node_name = name or str(getattr(fn, "__name__", "node"))
@@ -204,12 +209,12 @@ class DomeGuard(_Guard):
         def wrapped(state, config=None):  # noqa: ANN001, ANN202
             session = self.session(config)
             verdict: Verdict | None = None
-            if before is not None and (ev := before_event(state) if before_event else None) is not None:
+            if before is not None and (ev := tagged(before_event(state), agent) if before_event else None) is not None:
                 verdict = before.check(ev, session=session)
                 if verdict.blocked:
                     return self._update(verdict, state, key, hook, on_any_block=True)
             update = dict(call_node(state, config) or {})
-            if after is not None and (ev := after_event(state, update) if after_event else None) is not None:
+            if after is not None and (ev := tagged(after_event(state, update), agent) if after_event else None) is not None:
                 after_verdict = after.check(ev, session=session)
                 if after_verdict.blocked:
                     return self._update(after_verdict, state, key, hook, on_any_block=True)
@@ -256,7 +261,7 @@ class AsyncDomeGuard(_Guard):
         self._sessions.pop(thread, None)
         return ended
 
-    def node(self, to_event: ToEvent, *, checkpoint: Any = None, name: str = "dome", key: str = "dome",
+    def node(self, to_event: ToEvent, *, checkpoint: Any = None, name: str = "dome", key: str = "dome", agent: str | None = None,
              on_steer: Callable[[Verdict, State], dict[str, Any]] | None = None) -> Callable[..., Any]:
         """Like :meth:`DomeGuard.node`; the node is a coroutine. ``to_event`` may be ``async`` too."""
         if checkpoint is not None:
@@ -266,6 +271,7 @@ class AsyncDomeGuard(_Guard):
             event = to_event(state)
             if inspect.isawaitable(event):
                 event = await event
+            event = tagged(event, agent)
             if event is None:
                 return self._update(Verdict("allow"), state, key, checked=False)
             session = await self.session(config)
@@ -275,7 +281,7 @@ class AsyncDomeGuard(_Guard):
         return dome_node
 
     def wrap(self, fn: Callable[..., Any], *, before: Any = None, after: Any = None, before_event: ToEvent | None = None,
-             after_event: Callable[[State, Any], Any] | None = None, name: str | None = None, key: str = "dome",
+             after_event: Callable[[State, Any], Any] | None = None, name: str | None = None, key: str = "dome", agent: str | None = None,
              on_block: Callable[[Verdict, State], dict[str, Any]] | None = None) -> Callable[..., Any]:
         """Like :meth:`DomeGuard.wrap`; the node is a coroutine, and ``fn`` and the event builders may be ``async``."""
         node_name = name or str(getattr(fn, "__name__", "node"))
@@ -293,12 +299,12 @@ class AsyncDomeGuard(_Guard):
         async def wrapped(state, config=None):  # noqa: ANN001, ANN202
             session = await self.session(config)
             verdict: Verdict | None = None
-            if before is not None and (ev := await maybe(before_event(state)) if before_event else None) is not None:
+            if before is not None and (ev := tagged(await maybe(before_event(state)), agent) if before_event else None) is not None:
                 verdict = await before.check(ev, session=session)
                 if verdict.blocked:
                     return self._update(verdict, state, key, hook, on_any_block=True)
             update = dict(await maybe(call_node(state, config)) or {})
-            if after is not None and (ev := await maybe(after_event(state, update)) if after_event else None) is not None:
+            if after is not None and (ev := tagged(await maybe(after_event(state, update)), agent) if after_event else None) is not None:
                 after_verdict = await after.check(ev, session=session)
                 if after_verdict.blocked:
                     return self._update(after_verdict, state, key, hook, on_any_block=True)

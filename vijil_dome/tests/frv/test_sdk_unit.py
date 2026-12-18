@@ -736,3 +736,24 @@ def test_waiters_keep_one_gate_even_when_the_first_start_fails() -> None:
     for t in threads:
         t.join()
     assert guard._gates == {}
+
+
+def test_event_agent_is_empty_unless_given() -> None:
+    assert Event.build("user_input", text="hi").agent == ""
+    assert Event.build("tool_call", "pay", agent="payer").agent == "payer"
+
+
+@pytest.mark.asyncio
+async def test_langgraph_node_tags_events_with_its_agent() -> None:
+    from langgraph.graph import END, START, StateGraph
+
+    seen: list[str] = []
+    ac = aclient(FakeServer())
+    ac.observe(lambda event, verdict: seen.append(event.agent))
+    guard = AsyncDomeGuard(ac)
+    g = StateGraph(dict)
+    g.add_node("check", guard.node(lambda s: {"text": "hi"}, checkpoint=ac.checkpoint("c", "user_input", []), agent="planner"))
+    g.add_edge(START, "check")
+    g.add_edge("check", END)
+    await g.compile().ainvoke({}, {"configurable": {"thread_id": "t"}})
+    assert seen == ["planner"]
