@@ -751,7 +751,7 @@ async def test_langgraph_node_tags_events_with_its_agent() -> None:
     ac = aclient(FakeServer())
     ac.observe(lambda event, verdict: seen.append(event.agent))
     guard = AsyncDomeGuard(ac)
-    g = StateGraph(dict)
+    g = StateGraph(dict)  # type: ignore[type-var]
     g.add_node("check", guard.node(lambda s: {"text": "hi"}, checkpoint=ac.checkpoint("c", "user_input", []), agent="planner"))
     g.add_edge(START, "check")
     g.add_edge("check", END)
