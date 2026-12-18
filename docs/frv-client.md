@@ -67,8 +67,9 @@ print(session.ended.violations)                              # norms that ended 
   `DomeBlocked` if you prefer exceptions.
 * Steps are numbered by the SDK. A retry resends the same step, so a lost response never counts an event
   twice. After an outage the SDK reads the server's step and carries on.
-* If the server cannot be reached, `fail_mode="block"` denies the event and `"allow"` lets it through
-  (`v.degraded` is then true). Choose per agent.
+* If the server cannot be reached or answers with a 5xx or an unreadable body, `fail_mode="block"` denies
+  the event and `"allow"` lets it through (`v.degraded` is then true). This includes starting a session:
+  it starts on the first check that reaches the server. Choose per agent.
 * `enabled=False` switches Dome off entirely (nothing sensed or sent), to compare behaviour.
 * `dome.observe(fn)` calls `fn(event, verdict)` after every check, for logs and traces.
 

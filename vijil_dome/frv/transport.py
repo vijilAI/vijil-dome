@@ -40,8 +40,16 @@ class Transport:
             if resp.status_code in _RETRY_STATUS and attempt < self._retries:
                 last = f"HTTP {resp.status_code}"
                 continue
-            return self._decode(resp)
+            return self._decode_after(resp, attempt)
         raise ServerUnavailable(f"{method} {path}: {last}")
+
+    @staticmethod
+    def _decode_after(resp: httpx.Response, attempt: int) -> dict[str, Any]:
+        try:
+            return Transport._decode(resp)
+        except ApiError as exc:
+            exc.after_retry = attempt > 0
+            raise
 
     @staticmethod
     def _decode(resp: httpx.Response) -> dict[str, Any]:
@@ -86,5 +94,5 @@ class AsyncTransport:
             if resp.status_code in _RETRY_STATUS and attempt < self._retries:
                 last = f"HTTP {resp.status_code}"
                 continue
-            return Transport._decode(resp)
+            return Transport._decode_after(resp, attempt)
         raise ServerUnavailable(f"{method} {path}: {last}")

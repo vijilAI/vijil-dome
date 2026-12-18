@@ -17,6 +17,7 @@ class ApiError(DomeNormsError):
     def __init__(self, status: int, code: str, message: str, body: dict | None = None) -> None:
         super().__init__(f"{status} {code}: {message}")
         self.status, self.code, self.message, self.body = status, code, message, body or {}
+        self.after_retry = False
 
 
 class MissingSensors(DomeNormsError):

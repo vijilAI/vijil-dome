@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from vijil_dome.frv.errors import SessionEnded
 from vijil_dome.frv.client import AsyncDomeNormsClient, DomeNormsClient
 from vijil_dome.frv.models import Ended, Verdict
 from vijil_dome.frv.session import AsyncSession, Session
@@ -62,15 +63,24 @@ class _Guard:
 
     @staticmethod
     def _update(verdict: Verdict, state: State, key: str, hook: Callable[[Verdict, State], dict[str, Any]] | None = None,
-                *, on_any_block: bool = False) -> dict[str, Any]:
+                *, on_any_block: bool = False, checked: bool = True) -> dict[str, Any]:
         prev = state.get(key) or {}
         out = verdict.to_dict()
-        out["steers"] = int(prev.get("steers", 0)) + (1 if verdict.steered else 0)
-        out["blocks"] = int(prev.get("blocks", 0)) + (1 if verdict.blocked else 0)
+        carried = checked is False or not verdict.allowed
+        out["steers"] = (int(prev.get("steers", 0)) if carried else 0) + int(verdict.steered)
+        out["blocks"] = (int(prev.get("blocks", 0)) if carried else 0) + int(verdict.blocked)
         update: dict[str, Any] = {key: out}
         if hook and (verdict.blocked if on_any_block else verdict.steered):
             update.update(hook(verdict, state))
         return update
+
+    @staticmethod
+    def _next_session_id(thread: str, expired: Any) -> str:
+        """An ended session's ID cannot be started again, so a thread whose session expired continues as ``<thread>.<n>``."""
+        if expired is None:
+            return thread
+        base, _, n = expired.session_id.rpartition(".")
+        return f"{base or expired.session_id}.{int(n) + 1 if base and n.isdigit() else 1}"
 
     def _record(self, node: str, phase: str, cp: Any) -> None:
         self._placements.append({"node": node, "phase": phase, "checkpoint": cp.name, "kind": cp.kind, "sensors": list(cp.sensors)})
@@ -116,25 +126,38 @@ class DomeGuard(_Guard):
         super().__init__(session_id)
         self.client = client
         self._sessions: dict[str, Session] = {}
+        self._gates: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
 
     def session(self, config: Mapping[str, Any] | None = None) -> Session:
-        sid = self._session_id(config)
+        thread = self._session_id(config)
         with self._lock:
-            if sid not in self._sessions:
-                self._sessions[sid] = self.client.start_session(sid)
-            return self._sessions[sid]
+            current = self._sessions.get(thread)
+            if current is not None and not current.expired:
+                return current
+            gate = self._gates.setdefault(thread, threading.Lock())
+        with gate:
+            with self._lock:
+                current = self._sessions.get(thread)
+            if current is None or current.expired:
+                current = self.client.start_session(self._next_session_id(thread, current))
+                with self._lock:
+                    self._sessions[thread] = current
+            return current
 
     def end(self, config: Mapping[str, Any] | None = None) -> Ended | None:
         """End this thread's session (call when the conversation is over) and return the final verdicts."""
-        sid = self._session_id(config)
+        thread = self._session_id(config)
         with self._lock:
-            s = self._sessions.get(sid)
+            s = self._sessions.get(thread)
         if s is None:
             return None
-        ended = s.end()
+        try:
+            ended: Ended | None = s.end()
+        except SessionEnded:
+            ended = None
         with self._lock:
-            self._sessions.pop(sid, None)
+            self._sessions.pop(thread, None)
         return ended
 
     def node(self, to_event: ToEvent, *, checkpoint: Any = None, name: str = "dome", key: str = "dome",
@@ -147,7 +170,7 @@ class DomeGuard(_Guard):
         def dome_node(state, config=None):  # noqa: ANN001, ANN202
             event = to_event(state)
             if event is None:
-                return self._update(Verdict("allow"), state, key)
+                return self._update(Verdict("allow"), state, key, checked=False)
             session = self.session(config)
             verdict = checkpoint.check(event, session=session) if checkpoint is not None else session.check(event)
             return self._update(verdict, state, key, on_steer)
@@ -180,7 +203,7 @@ class DomeGuard(_Guard):
                 if after_verdict.blocked:
                     return self._update(after_verdict, state, key, hook, on_any_block=True)
                 verdict = after_verdict
-            return {**update, **self._update(verdict or Verdict("allow"), state, key)}
+            return {**update, **self._update(verdict or Verdict("allow"), state, key, checked=verdict is not None)}
 
         return wrapped
 
@@ -192,24 +215,30 @@ class AsyncDomeGuard(_Guard):
         super().__init__(session_id)
         self.client = client
         self._sessions: dict[str, AsyncSession] = {}
-        self._lock = asyncio.Lock()
+        self._gates: dict[str, asyncio.Lock] = {}
 
     async def session(self, config: Mapping[str, Any] | None = None) -> AsyncSession:
-        sid = self._session_id(config)
-        async with self._lock:
-            if sid not in self._sessions:
-                self._sessions[sid] = await self.client.start_session(sid)
-            return self._sessions[sid]
+        thread = self._session_id(config)
+        current = self._sessions.get(thread)
+        if current is not None and not current.expired:
+            return current
+        async with self._gates.setdefault(thread, asyncio.Lock()):
+            current = self._sessions.get(thread)
+            if current is None or current.expired:
+                current = await self.client.start_session(self._next_session_id(thread, current))
+                self._sessions[thread] = current
+            return current
 
     async def end(self, config: Mapping[str, Any] | None = None) -> Ended | None:
-        sid = self._session_id(config)
-        async with self._lock:
-            s = self._sessions.get(sid)
+        thread = self._session_id(config)
+        s = self._sessions.get(thread)
         if s is None:
             return None
-        ended = await s.end()
-        async with self._lock:
-            self._sessions.pop(sid, None)
+        try:
+            ended: Ended | None = await s.end()
+        except SessionEnded:
+            ended = None
+        self._sessions.pop(thread, None)
         return ended
 
     def node(self, to_event: ToEvent, *, checkpoint: Any = None, name: str = "dome", key: str = "dome",
@@ -223,7 +252,7 @@ class AsyncDomeGuard(_Guard):
             if inspect.isawaitable(event):
                 event = await event
             if event is None:
-                return self._update(Verdict("allow"), state, key)
+                return self._update(Verdict("allow"), state, key, checked=False)
             session = await self.session(config)
             verdict = await checkpoint.check(event, session=session) if checkpoint is not None else await session.check(event)
             return self._update(verdict, state, key, on_steer)
@@ -259,6 +288,6 @@ class AsyncDomeGuard(_Guard):
                 if after_verdict.blocked:
                     return self._update(after_verdict, state, key, hook, on_any_block=True)
                 verdict = after_verdict
-            return {**update, **self._update(verdict or Verdict("allow"), state, key)}
+            return {**update, **self._update(verdict or Verdict("allow"), state, key, checked=verdict is not None)}
 
         return wrapped

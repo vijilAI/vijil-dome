@@ -16,9 +16,9 @@ from vijil_dome.frv import (
     Event,
     MissingSensors,
     SensorRegistry,
-    ServerUnavailable,
     load_sensors,
 )
+from vijil_dome.frv.errors import SessionEnded
 from vijil_dome.frv.langgraph import DomeGuard, steer_as_user_message
 
 BASE = "http://dome.test"
@@ -43,15 +43,15 @@ class FakeServer:
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content) if req.content else {}
-        self.calls.append((req.method, req.url.path, body))
+        self.calls.append((req.method, req.url.raw_path.decode(), body))
         if self.script:
             item = self.script.pop(0)
             if isinstance(item, BaseException):
                 raise item
             return item
-        if req.method == "POST" and req.url.path == SESSION:
+        if req.method == "POST" and not req.url.path.endswith(("/events", "/end")):
             return httpx.Response(201, json={"step": 0})
-        if req.method == "GET" and req.url.path == SESSION:
+        if req.method == "GET":
             return httpx.Response(200, json={"step": self.next_step, "state_lost": False, "norms": []})
         if req.url.path.endswith("/end"):
             return httpx.Response(200, json={"state_lost": False, "norms": [{"policy": "p", "norm": "n", "outcome": "violated", "level": "", "final": True}]})
@@ -245,11 +245,15 @@ def test_a_router_without_a_deny_target_refuses_to_guess() -> None:
         DomeGuard(client(FakeServer())).router(allow="a")({"dome": {"decision": "deny"}})
 
 
-def test_unreachable_server_is_an_error_at_start() -> None:
+@pytest.mark.parametrize(("fail_mode", "decision"), [("block", "deny"), ("allow", "allow")])
+def test_an_unreachable_server_at_start_applies_fail_mode_and_the_session_starts_later(fail_mode: str, decision: str) -> None:
     srv = FakeServer()
     srv.script = [httpx.ConnectError("down")] * 3
-    with pytest.raises(ServerUnavailable):
-        client(srv, retries=2).start_session("s1")
+    s = client(srv, retries=2, fail_mode=fail_mode).start_session("s1")
+    srv.script = [httpx.ConnectError("down")] * 3
+    v = s.check(pay())
+    assert v.decision == decision and v.degraded
+    assert s.check(pay()).allowed and not s.check(pay()).degraded
 
 
 # -- async ----------------------------------------------------------------------------------------------
@@ -594,3 +598,75 @@ def test_event_fields_cannot_change_the_events_kind() -> None:
     with pytest.raises(ValueError, match="cannot carry type"):
         cp.check(tool="pay", args={"amount": 5}, type="user_input", session=c.start_session("s1"))
     assert Event.build("tool_call", "pay", type="tool_call")["type"] == "tool_call"
+
+
+def test_a_mismatch_on_a_resent_event_means_it_was_applied_and_is_not_sent_again() -> None:
+    srv = FakeServer()
+    s = client(srv, retries=1, fail_mode="allow").start_session("s1")
+    srv.script = [httpx.ReadTimeout("reply lost"), httpx.Response(409, json={"error": {"code": "step_mismatch", "message": "x", "expected_step": 1}})]
+    srv.next_step = 1
+    assert s.check(pay()).degraded
+    assert [c[2]["step"] for c in srv.calls if c[1].endswith("/events")] == [0, 0]
+
+
+@pytest.mark.parametrize("reply", [httpx.Response(500, json={"error": {"code": "internal", "message": "x"}}), httpx.Response(200, text="<html>proxy</html>")])
+def test_a_server_error_or_an_unreadable_reply_applies_fail_mode(reply: httpx.Response) -> None:
+    srv = FakeServer()
+    s = client(srv, retries=0, fail_mode="allow").start_session("s1")
+    srv.script = [reply]
+    assert s.check(pay()).degraded
+
+
+def test_agent_and_session_ids_are_escaped_in_the_path() -> None:
+    srv = FakeServer()
+    srv.script = [httpx.Response(201, json={"step": 0})]
+    client(srv).start_session("conv?1/x")
+    assert srv.calls[0][1] == "/v1/agents/a1/sessions/conv%3F1%2Fx"
+
+
+def test_a_thread_whose_session_ended_continues_in_a_new_one() -> None:
+    srv = FakeServer()
+    guard = DomeGuard(client(srv))
+    node = guard.node(lambda s: pay())
+    cfg = {"configurable": {"thread_id": "s1"}}
+    node({"messages": []}, cfg)
+    srv.script = [httpx.Response(410, json={"error": {"code": "session_ended", "message": "x"}}), httpx.Response(201, json={"step": 0})]
+    with pytest.raises(SessionEnded):
+        node({"messages": []}, cfg)
+    assert node({"messages": []}, cfg)["dome"]["decision"] == "allow"
+    assert guard.session(cfg).session_id == "s1.1"
+
+
+def test_the_steer_count_restarts_after_an_allowed_event() -> None:
+    srv = FakeServer()
+    node = DomeGuard(client(srv)).node(lambda s: pay())
+    cfg = {"configurable": {"thread_id": "s1"}}
+    state: dict = {}
+    for decision in ("steer", "allow", "steer"):
+        srv.decision = {"decision": decision, "steer": {"message": "wait"}} if decision == "steer" else {"decision": "allow"}
+        state["dome"] = node(state, cfg)["dome"]
+    assert state["dome"]["steers"] == 1
+
+
+def test_one_threads_slow_start_does_not_hold_up_another() -> None:
+    import threading
+
+    srv = FakeServer()
+    c = client(srv)
+    guard = DomeGuard(c)
+    release, started = threading.Event(), threading.Event()
+    real = c.start_session
+
+    def slow_for_a(session_id=None):
+        if session_id == "a":
+            started.set()
+            release.wait(5)
+        return real(session_id)
+
+    c.start_session = slow_for_a  # type: ignore[method-assign]
+    slow = threading.Thread(target=guard.session, args=({"configurable": {"thread_id": "a"}},))
+    slow.start()
+    assert started.wait(5)
+    assert guard.session({"configurable": {"thread_id": "b"}}).session_id == "b"
+    release.set()
+    slow.join()

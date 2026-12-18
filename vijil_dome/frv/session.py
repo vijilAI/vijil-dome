@@ -6,12 +6,13 @@ import asyncio
 import contextvars
 import logging
 import threading
+import urllib.parse
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any, Literal
 
-from vijil_dome.frv.errors import ApiError, MissingSensors, ServerUnavailable
+from vijil_dome.frv.errors import ApiError, MissingSensors, ServerUnavailable, SessionEnded
 from vijil_dome.frv.models import Ended, Event, Verdict
 from vijil_dome.frv.sensors import SensorRegistry
 from vijil_dome.frv.transport import AsyncTransport, Transport
@@ -40,13 +41,16 @@ class _Base:
         self._sensors, self._fail_mode, self._enabled, self._observers = sensors, fail_mode, enabled, observers
         self._step = 0
         self._delivery_unknown = False
+        self._started = False
+        self.expired = False
         self._history: list[Event] = []
         self.ended: Ended | None = None
         self._tokens: list[contextvars.Token] = []
 
     @property
     def _path(self) -> str:
-        return f"/v1/agents/{self.agent_id}/sessions/{self.session_id}"
+        agent, session = (urllib.parse.quote(part, safe="") for part in (self.agent_id, self.session_id))
+        return f"/v1/agents/{agent}/sessions/{session}"
 
     @property
     def step(self) -> int:
@@ -73,6 +77,23 @@ class _Base:
     @staticmethod
     def _body(ev: Event, values: dict[str, Any]) -> dict[str, Any]:
         return {"kind": ev["type"], "name": ev.name, "aps": values}
+
+    @staticmethod
+    def _step_of(body: dict[str, Any]) -> int:
+        step = body.get("step")
+        if not isinstance(step, int):
+            raise ServerUnavailable("the server's response has no step")
+        return step
+
+    def _decided_step(self, raw: dict[str, Any]) -> int:
+        if "decision" not in raw:
+            raise ServerUnavailable("the server's response has no decision")
+        return self._step_of(raw)
+
+    def _refuse_if_applied(self, exc: ApiError) -> None:
+        """A mismatch on a request we had to resend means the first send was applied and only its reply was lost."""
+        if exc.after_retry and exc.body.get("expected_step") == self._step + 1:
+            raise ServerUnavailable("the server applied this event but its reply was lost") from exc
 
     @staticmethod
     def _start_error(exc: ApiError) -> Exception:
@@ -110,9 +131,13 @@ class Session(_Base):
             return self
         try:
             started = self._t.request("POST", self._path, {"aps": self._sensors.names})
+        except ServerUnavailable:
+            logger.warning("dome session %s not started: server unreachable; each check applies fail_mode", self.session_id)
+            return self
         except ApiError as exc:
             raise self._start_error(exc) from exc
-        self._step = started.get("step", self._step)
+        self._step = self._step_of(started)
+        self._started = True
         return self
 
     def end(self) -> Ended:
@@ -149,17 +174,25 @@ class Session(_Base):
     def _send(self, ev: Event, values: dict[str, Any]) -> Verdict:
         try:
             raw = self._post_event(self._body(ev, values))
+            step = self._decided_step(raw)
+        except SessionEnded:
+            self.expired = True
+            raise
         except (ServerUnavailable, ApiError) as exc:
-            if isinstance(exc, ApiError) and exc.status != 429:
+            if isinstance(exc, ApiError) and exc.status < 500 and exc.status != 429:
                 raise
             self._delivery_unknown = True
             return self._unavailable(exc, values)
-        self._step = raw["step"] + 1
+        self._step = step + 1
         return Verdict.from_wire(raw, values)
 
     def _post_event(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not self._started:
+            self.start()
+            if not self._started:
+                raise ServerUnavailable(f"session {self.session_id} is not started")
         if self._delivery_unknown:
-            self._step = self._t.request("GET", self._path)["step"]
+            self._step = self._step_of(self._t.request("GET", self._path))
             self._delivery_unknown = False
         for attempt in range(2):
             try:
@@ -168,10 +201,11 @@ class Session(_Base):
                 if attempt:
                     raise
                 if exc.code in ("step_mismatch", "step_conflict"):
-                    # An earlier event we never heard back about was applied. Take the server's step.
-                    self._step = self._t.request("GET", self._path)["step"]
+                    self._refuse_if_applied(exc)
+                    self._step = self._step_of(self._t.request("GET", self._path))
                 elif exc.code == "session_not_started":
-                    self.start()  # the server lost a session that had decided nothing yet
+                    self._started = False
+                    self.start()
                 else:
                     raise
         raise AssertionError("unreachable")
@@ -190,9 +224,13 @@ class AsyncSession(_Base):
             return self
         try:
             started = await self._t.request("POST", self._path, {"aps": self._sensors.names})
+        except ServerUnavailable:
+            logger.warning("dome session %s not started: server unreachable; each check applies fail_mode", self.session_id)
+            return self
         except ApiError as exc:
             raise self._start_error(exc) from exc
-        self._step = started.get("step", self._step)
+        self._step = self._step_of(started)
+        self._started = True
         return self
 
     async def end(self) -> Ended:
@@ -228,20 +266,28 @@ class AsyncSession(_Base):
     async def _send(self, ev: Event, values: dict[str, Any]) -> Verdict:
         try:
             raw = await self._post_event(self._body(ev, values))
+            step = self._decided_step(raw)
         except asyncio.CancelledError:
             self._delivery_unknown = True
             raise
+        except SessionEnded:
+            self.expired = True
+            raise
         except (ServerUnavailable, ApiError) as exc:
-            if isinstance(exc, ApiError) and exc.status != 429:
+            if isinstance(exc, ApiError) and exc.status < 500 and exc.status != 429:
                 raise
             self._delivery_unknown = True
             return self._unavailable(exc, values)
-        self._step = raw["step"] + 1
+        self._step = step + 1
         return Verdict.from_wire(raw, values)
 
     async def _post_event(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not self._started:
+            await self.start()
+            if not self._started:
+                raise ServerUnavailable(f"session {self.session_id} is not started")
         if self._delivery_unknown:
-            self._step = (await self._t.request("GET", self._path))["step"]
+            self._step = self._step_of(await self._t.request("GET", self._path))
             self._delivery_unknown = False
         for attempt in range(2):
             try:
@@ -250,8 +296,10 @@ class AsyncSession(_Base):
                 if attempt:
                     raise
                 if exc.code in ("step_mismatch", "step_conflict"):
-                    self._step = (await self._t.request("GET", self._path))["step"]
+                    self._refuse_if_applied(exc)
+                    self._step = self._step_of(await self._t.request("GET", self._path))
                 elif exc.code == "session_not_started":
+                    self._started = False
                     await self.start()
                 else:
                     raise
