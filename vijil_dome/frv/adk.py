@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from google.adk.agents.callback_context import CallbackContext
+from google.adk.agents import LoopAgent, ParallelAgent, SequentialAgent
 from google.adk.agents.base_agent import BaseAgent
+from google.adk.agents.callback_context import CallbackContext
 from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.tools.base_tool import BaseTool
@@ -27,61 +28,84 @@ def is_final_reply(response: LlmResponse) -> bool:
     return not response.partial and bool(text_of(response.content)) and not any(part.function_call for part in parts)
 
 
+def ends_invocation(agent: Any) -> bool:
+    """False for an agent whose reply feeds the next step of a workflow agent rather than the user."""
+    while (parent := agent.parent_agent) is not None:
+        if isinstance(parent, (LoopAgent, ParallelAgent)):
+            return False
+        if isinstance(parent, SequentialAgent) and parent.sub_agents[-1] is not agent:
+            return False
+        agent = parent
+    return True
+
+
+def conversation_key(app_name: str, user_id: str, session_id: str) -> str:
+    return f"{app_name}/{user_id}/{session_id}"
+
+
 def model_text(message: str) -> types.Content:
     return types.Content(role="model", parts=[types.Part(text=message)])
 
 
 class DomePlugin(BasePlugin):
-    """One Dome session per ADK session. A held-back tool call or result is replaced by the policy message,
-    and so is a held-back reply or a halted run. ADK wraps a tool's non-dict return as ``{"result": value}``;
-    ``unwrap_result`` shows sensors the bare value instead."""
+    """One Dome session per ADK session; ``unwrap_result`` shows sensors a tool's bare return, not ADK's ``{"result": v}``."""
 
     def __init__(self, client: AsyncDomeNormsClient, placements: Placements, *, name: str = "dome", unwrap_result: bool = False) -> None:
         super().__init__(name=name)
         self._unwrap_result = unwrap_result
         self.core = HookCore(client, placements)
         self._held_back: set[tuple[str, str]] = set()
+        self._input_checked: set[str] = set()
 
     @staticmethod
-    def _call(tool_context: ToolContext) -> tuple[str, str]:
-        return tool_context.session.id, tool_context.function_call_id or ""
+    def _key(context: CallbackContext) -> str:
+        session = context.session
+        return conversation_key(session.app_name, session.user_id, session.id)
 
-    def _shown(self, result: dict) -> Any:
-        return result["result"] if self._unwrap_result and list(result) == ["result"] else result
+    @classmethod
+    def _call(cls, tool_context: ToolContext) -> tuple[str, str]:
+        return cls._key(tool_context), tool_context.function_call_id or ""
 
-    async def session(self, session_id: str) -> AsyncSession:
+    def _shown(self, result: Any) -> Any:
+        return result["result"] if self._unwrap_result and isinstance(result, dict) and list(result) == ["result"] else result
+
+    async def session(self, session_id: str, *, app_name: str, user_id: str) -> AsyncSession:
         """The Dome session the plugin uses for an ADK session, for checks of your own."""
-        return await self.core.session(session_id)
+        return await self.core.session(conversation_key(app_name, user_id, session_id))
 
-    async def end(self, session_id: str) -> Ended | None:
-        return await self.core.end(session_id)
+    async def end(self, session_id: str, *, app_name: str, user_id: str) -> Ended | None:
+        return await self.core.end(conversation_key(app_name, user_id, session_id))
 
     async def before_agent_callback(self, *, agent: BaseAgent, callback_context: CallbackContext) -> types.Content | None:
-        if agent.parent_agent is not None:
+        if callback_context.invocation_id in self._input_checked:
             return None
-        verdict = await self.core.user_input(callback_context.session.id, text_of(callback_context.user_content), agent.name)
+        self._input_checked.add(callback_context.invocation_id)
+        verdict = await self.core.user_input(self._key(callback_context), text_of(callback_context.user_content), agent.name)
         return model_text(policy_message(verdict)) if verdict and verdict.blocked else None
 
     async def before_tool_callback(self, *, tool: BaseTool, tool_args: dict[str, Any], tool_context: ToolContext) -> dict | None:
-        verdict = await self.core.tool_call(tool_context.session.id, tool.name, tool_args, tool_context.function_call_id or "", tool_context.agent_name)
+        verdict = await self.core.tool_call(self._key(tool_context), tool.name, tool_args, tool_context.function_call_id or "", tool_context.agent_name)
         if verdict and verdict.blocked:
             self._held_back.add(self._call(tool_context))
             return {"error": policy_message(verdict)}
         return None
 
-    async def after_tool_callback(self, *, tool: BaseTool, tool_args: dict[str, Any], tool_context: ToolContext, result: dict) -> dict | None:
+    async def after_tool_callback(self, *, tool: BaseTool, tool_args: dict[str, Any], tool_context: ToolContext, result: Any) -> dict | None:
         if self._call(tool_context) in self._held_back:
             self._held_back.discard(self._call(tool_context))
             return None
-        error = result.get("error")
+        error = result.get("error") if isinstance(result, dict) else None
         verdict = await self.core.tool_result(
-            tool_context.session.id, tool.name, tool_args, tool_context.function_call_id or "",
+            self._key(tool_context), tool.name, tool_args, tool_context.function_call_id or "",
             result=None if error else self._shown(result), error=str(error) if error else None, agent=tool_context.agent_name,
         )
         return {"error": policy_message(verdict)} if verdict and verdict.blocked else None
 
     async def after_model_callback(self, *, callback_context: CallbackContext, llm_response: LlmResponse) -> LlmResponse | None:
-        if not is_final_reply(llm_response):
+        if not is_final_reply(llm_response) or not ends_invocation(callback_context._invocation_context.agent):
             return None
-        verdict = await self.core.final_response(callback_context.session.id, text_of(llm_response.content), callback_context.agent_name)
+        verdict = await self.core.final_response(self._key(callback_context), text_of(llm_response.content), callback_context.agent_name)
         return LlmResponse(content=model_text(policy_message(verdict))) if verdict and verdict.blocked else None
+
+    async def after_run_callback(self, *, invocation_context: Any) -> None:
+        self._input_checked.discard(invocation_context.invocation_id)

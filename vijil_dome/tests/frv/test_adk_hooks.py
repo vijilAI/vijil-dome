@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("google.adk")
 
-from google.adk.agents import LlmAgent  # noqa: E402
+from google.adk.agents import LlmAgent, SequentialAgent  # noqa: E402
 
 from vijil_dome.frv import AsyncDomeNormsClient, SensorRegistry  # noqa: E402
 from vijil_dome.frv.adk import DomePlugin  # noqa: E402
@@ -128,8 +128,8 @@ async def test_each_adk_session_gets_its_own_dome_session_and_can_be_ended() -> 
     adk, _, plugin = run(srv, [say("one"), say("two")])
     await adk.ask("a", session_id="adk-1")
     await adk.ask("b", session_id="adk-2")
-    assert {session for session, _, _ in srv.events()} == {"adk-1", "adk-2"}
-    assert (await plugin.end("adk-1")) is not None and await plugin.end("adk-1") is None
+    assert {session.rsplit("%2F", 1)[-1] for session, _, _ in srv.events()} == {"adk-1", "adk-2"}
+    assert (await plugin.end("adk-1", app_name="frv_test", user_id="u")) is not None and await plugin.end("adk-1", app_name="frv_test", user_id="u") is None
 
 
 @pytest.mark.asyncio
@@ -171,3 +171,36 @@ async def test_every_event_names_the_adk_agent_that_produced_it() -> None:
     adk = AdkRun(agent(ScriptedLlm(script=[call("lookup", order_id="A"), say("ok")]), []), [plugin])
     await adk.ask("where is A?")
     assert seen == [("user_input", "shop"), ("tool_call", "shop"), ("tool_result", "shop"), ("final_response", "shop")]
+
+
+@pytest.mark.asyncio
+async def test_users_with_the_same_session_id_get_separate_dome_sessions() -> None:
+    srv = RuleServer({})
+    adk, _, _ = run(srv, [say("one"), say("two")])
+    await adk.ask("a", user_id="ann")
+    await adk.ask("b", user_id="bob")
+    assert len({session for session, _, _ in srv.events()}) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_message_resumed_on_a_sub_agent_is_still_checked() -> None:
+    srv = RuleServer({})
+    client = dome(srv)
+    model = ScriptedLlm(script=[call("transfer_to_agent", agent_name="billing"), say("handled"), say("again")])
+    billing = LlmAgent(name="billing", model=model, instruction="Billing.")
+    root = LlmAgent(name="root", model=model, sub_agents=[billing], instruction="Route.")
+    adk = AdkRun(root, [DomePlugin(client, placements(client))])
+    await adk.ask("first")
+    await adk.ask("second")
+    assert [k for _, k, _ in srv.events()].count("user_input") == 2
+
+
+@pytest.mark.asyncio
+async def test_only_the_last_step_of_a_pipeline_is_checked_as_the_final_reply() -> None:
+    srv = RuleServer({})
+    client = dome(srv)
+    model = ScriptedLlm(script=[say("draft"), say("final")])
+    steps = [LlmAgent(name=name, model=model, instruction=name) for name in ("drafter", "editor")]
+    adk = AdkRun(SequentialAgent(name="pipeline", sub_agents=steps), [DomePlugin(client, placements(client))])
+    assert await adk.ask("write") == "final"
+    assert [k for _, k, _ in srv.events()].count("final_response") == 1

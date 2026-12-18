@@ -101,6 +101,12 @@ def test_a_denied_reply_is_replaced_at_once() -> None:
     assert agent("hello").message["content"][0]["text"].startswith("Blocked by policy") and model.calls == 1
 
 
+def test_a_reply_ended_by_a_stop_sequence_is_still_checked() -> None:
+    agent, model, _, _, server = make([say("secret", stop_reason="stop_sequence")])
+    respond(server, httpx.Response(201, json={"step": 0}), verdict("allow"), verdict("deny"))
+    assert agent("hello").message["content"][0]["text"].startswith("Blocked by policy")
+
+
 def test_a_blocked_user_message_stops_the_run_before_the_model() -> None:
     agent, model, _, _, server = make([say("hi")])
     respond(server, httpx.Response(201, json={"step": 0}), verdict("deny"))
@@ -110,7 +116,7 @@ def test_a_blocked_user_message_stops_the_run_before_the_model() -> None:
 
 def test_a_server_failure_blocks_the_tool_by_default() -> None:
     agent, model, shop, _, server = make([call("pay", amount=5), say("ok")])
-    respond(server, httpx.Response(201, json={"step": 0}), httpx.Response(200, text="<html>"), httpx.Response(200, text="<html>"), httpx.Response(200, text="<html>"))
+    respond(server, httpx.Response(201, json={"step": 0}), verdict("allow"), httpx.Response(200, text="<html>"), httpx.Response(200, text="<html>"), httpx.Response(200, text="<html>"))
     agent("pay five")
     assert shop.paid == []
 

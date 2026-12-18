@@ -13,8 +13,8 @@ def call(name: str, **args: Any) -> tuple[str, str, dict[str, Any]]:
     return ("tool", name, args)
 
 
-def say(text: str) -> tuple[str, str, dict[str, Any]]:
-    return ("say", text, {})
+def say(text: str, stop_reason: str = "end_turn") -> tuple[str, str, dict[str, Any]]:
+    return ("say", text, {"stop_reason": stop_reason})
 
 
 class ScriptedModel(Model):
@@ -46,5 +46,5 @@ class ScriptedModel(Model):
             yield {"contentBlockStart": {"start": {}}}
             yield {"contentBlockDelta": {"delta": {"text": text}}}
             yield {"contentBlockStop": {}}
-            yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {"messageStop": {"stopReason": args.get("stop_reason", "end_turn")}}
         yield {"metadata": {"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}, "metrics": {"latencyMs": 1}}}

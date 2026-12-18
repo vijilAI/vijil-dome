@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from google.adk.agents import LlmAgent
+from google.adk.agents.base_agent import BaseAgent
 from google.adk.apps import App
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
@@ -43,16 +43,16 @@ class ScriptedLlm(BaseLlm):
 class AdkRun:
     """An ADK agent with plugins, in an in-memory session service; ``ask`` returns the final reply text."""
 
-    def __init__(self, agent: LlmAgent, plugins: list[BasePlugin]) -> None:
+    def __init__(self, agent: BaseAgent, plugins: list[BasePlugin]) -> None:
         self.sessions = InMemorySessionService()
         self.runner = Runner(app=App(name="frv_test", root_agent=agent, plugins=plugins), session_service=self.sessions)
 
-    async def ask(self, text: str, session_id: str = "adk-1") -> str:
-        if not await self.sessions.get_session(app_name="frv_test", user_id="u", session_id=session_id):
-            await self.sessions.create_session(app_name="frv_test", user_id="u", session_id=session_id)
+    async def ask(self, text: str, session_id: str = "adk-1", user_id: str = "u") -> str:
+        if not await self.sessions.get_session(app_name="frv_test", user_id=user_id, session_id=session_id):
+            await self.sessions.create_session(app_name="frv_test", user_id=user_id, session_id=session_id)
         reply = ""
         message = types.Content(role="user", parts=[types.Part(text=text)])
-        async for event in self.runner.run_async(user_id="u", session_id=session_id, new_message=message):
+        async for event in self.runner.run_async(user_id=user_id, session_id=session_id, new_message=message):
             if event.is_final_response() and event.content:
                 reply = "".join(p.text or "" for p in event.content.parts or [])
         return reply

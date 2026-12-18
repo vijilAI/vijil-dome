@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -37,7 +36,10 @@ def policy_message(verdict: Verdict) -> str:
     return f"[Policy] {verdict.message}"
 
 
-_GUARDS: weakref.WeakKeyDictionary[AsyncDomeNormsClient, AsyncDomeGuard] = weakref.WeakKeyDictionary()
+def shared_guard(client: AsyncDomeNormsClient) -> AsyncDomeGuard:
+    if not hasattr(client, "_hook_guard"):
+        client._hook_guard = AsyncDomeGuard(client)  # type: ignore[attr-defined]
+    return client._hook_guard  # type: ignore[attr-defined, no-any-return]
 
 
 class HookCore:
@@ -46,7 +48,7 @@ class HookCore:
 
     def __init__(self, client: AsyncDomeNormsClient, placements: Placements) -> None:
         self.client, self.placements = client, placements
-        self._guard = _GUARDS.setdefault(client, AsyncDomeGuard(client))
+        self._guard = shared_guard(client)
 
     @staticmethod
     def _config(conversation: str) -> dict[str, Any]:

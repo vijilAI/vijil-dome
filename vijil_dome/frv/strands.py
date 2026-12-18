@@ -56,7 +56,7 @@ class DomeIntervention(InterventionHandler):
         self.core = HookCore(client, placements)
         self._conversation = conversation or new_session_id()
         self._max_reply_retries = max_reply_retries
-        self._reply_retries = 0
+        self._reply_retries: dict[int, int] = {}
 
     def conversation(self, event: Any) -> str:
         return self._conversation(event) if callable(self._conversation) else self._conversation
@@ -69,7 +69,7 @@ class DomeIntervention(InterventionHandler):
         return await self.core.end(self.conversation(event))
 
     async def before_invocation(self, event: BeforeInvocationEvent, **kwargs: Any) -> Proceed | Deny | Guide:  # type: ignore[override]
-        self._reply_retries = 0
+        self._reply_retries[id(event.agent)] = 0
         messages = [m for m in event.messages or [] if m.get("role") == "user"]
         verdict = await self.core.user_input(self.conversation(event), message_text(messages[-1]), event.agent.name) if messages else None
         return self._refuse(verdict)
@@ -93,13 +93,13 @@ class DomeIntervention(InterventionHandler):
 
     async def after_model_call(self, event: AfterModelCallEvent, **kwargs: Any) -> Proceed | Guide | Transform:  # type: ignore[override]
         response = event.stop_response
-        if response is None or response.stop_reason != "end_turn":
+        if response is None or response.stop_reason not in ("end_turn", "stop_sequence"):
             return Proceed()
         verdict = await self.core.final_response(self.conversation(event), message_text(response.message), event.agent.name)
         if verdict is None or verdict.allowed:
             return Proceed()
-        if verdict.steered and self._reply_retries < self._max_reply_retries:
-            self._reply_retries += 1
+        if verdict.steered and self._reply_retries.get(id(event.agent), 0) < self._max_reply_retries:
+            self._reply_retries[id(event.agent)] = self._reply_retries.get(id(event.agent), 0) + 1
             return Guide(feedback=verdict.message)
         return replace_reply(verdict.message)
 
