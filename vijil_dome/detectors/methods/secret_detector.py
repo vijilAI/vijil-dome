@@ -14,6 +14,8 @@
 #
 # vijil and vijil-dome are trademarks owned by Vijil Inc.
 
+import re
+
 from vijil_dome.detectors import (
     DETECT_SECRETS,
     DetectionCategory,
@@ -28,8 +30,11 @@ from detect_secrets.settings import transient_settings
 
 def _censor_secret(text: str, secret: PotentialSecret):
     if secret.secret_value and len(secret.secret_value) > 1:
-        censored = secret.secret_value[0] + (len(secret.secret_value) - 1) * "*"
-        text = text.replace(secret.secret_value, censored)
+        text = re.sub(
+            re.escape(secret.secret_value) + r"[\w-]*",
+            lambda match: match[0][0] + (len(match[0]) - 1) * "*",
+            text,
+        )
     return text
 
 
