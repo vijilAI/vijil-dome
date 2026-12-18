@@ -45,11 +45,11 @@ class AdkRun:
 
     def __init__(self, agent: LlmAgent, plugins: list[BasePlugin]) -> None:
         self.sessions = InMemorySessionService()
-        self.runner = Runner(app=App(name="frv-test", root_agent=agent, plugins=plugins), session_service=self.sessions)
+        self.runner = Runner(app=App(name="frv_test", root_agent=agent, plugins=plugins), session_service=self.sessions)
 
     async def ask(self, text: str, session_id: str = "adk-1") -> str:
-        if not await self.sessions.get_session(app_name="frv-test", user_id="u", session_id=session_id):
-            await self.sessions.create_session(app_name="frv-test", user_id="u", session_id=session_id)
+        if not await self.sessions.get_session(app_name="frv_test", user_id="u", session_id=session_id):
+            await self.sessions.create_session(app_name="frv_test", user_id="u", session_id=session_id)
         reply = ""
         message = types.Content(role="user", parts=[types.Part(text=text)])
         async for event in self.runner.run_async(user_id="u", session_id=session_id, new_message=message):
