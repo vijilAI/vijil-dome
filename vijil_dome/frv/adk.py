@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
-from google.adk.agents import LoopAgent, ParallelAgent, SequentialAgent
+from google.adk.agents import SequentialAgent
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.models.llm_response import LlmResponse
@@ -29,10 +30,8 @@ def is_final_reply(response: LlmResponse) -> bool:
 
 
 def ends_invocation(agent: Any) -> bool:
-    """False for an agent whose reply feeds the next step of a workflow agent rather than the user."""
+    """False for a non-last step of a sequential pipeline; loop and parallel children are checked, since any may be the last."""
     while (parent := agent.parent_agent) is not None:
-        if isinstance(parent, (LoopAgent, ParallelAgent)):
-            return False
         if isinstance(parent, SequentialAgent) and parent.sub_agents[-1] is not agent:
             return False
         agent = parent
@@ -40,7 +39,7 @@ def ends_invocation(agent: Any) -> bool:
 
 
 def conversation_key(app_name: str, user_id: str, session_id: str) -> str:
-    return f"{app_name}/{user_id}/{session_id}"
+    return "/".join(quote(part, safe="") for part in (app_name, user_id, session_id))
 
 
 def model_text(message: str) -> types.Content:

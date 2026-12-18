@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("google.adk")
 
-from google.adk.agents import LlmAgent, SequentialAgent  # noqa: E402
+from google.adk.agents import LlmAgent, LoopAgent, SequentialAgent  # noqa: E402
 
 from vijil_dome.frv import AsyncDomeNormsClient, SensorRegistry  # noqa: E402
 from vijil_dome.frv.adk import DomePlugin  # noqa: E402
@@ -204,3 +204,22 @@ async def test_only_the_last_step_of_a_pipeline_is_checked_as_the_final_reply() 
     adk = AdkRun(SequentialAgent(name="pipeline", sub_agents=steps), [DomePlugin(client, placements(client))])
     assert await adk.ask("write") == "final"
     assert [k for _, k, _ in srv.events()].count("final_response") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_loop_agents_reply_is_checked() -> None:
+    srv = RuleServer({})
+    client = dome(srv)
+    model = ScriptedLlm(script=[say("done")])
+    loop = LoopAgent(name="loop", max_iterations=1, sub_agents=[LlmAgent(name="worker", model=model, instruction="Work.")])
+    await AdkRun(loop, [DomePlugin(client, placements(client))]).ask("go")
+    assert [k for _, k, _ in srv.events()].count("final_response") == 1
+
+
+@pytest.mark.asyncio
+async def test_ids_containing_a_slash_cannot_share_a_dome_session() -> None:
+    srv = RuleServer({})
+    adk, _, _ = run(srv, [say("one"), say("two")])
+    await adk.ask("a", user_id="ann/team", session_id="chat")
+    await adk.ask("b", user_id="ann", session_id="team/chat")
+    assert len({session for session, _, _ in srv.events()}) == 2
