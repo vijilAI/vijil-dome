@@ -86,8 +86,8 @@ class _Base:
         return step
 
     def _decided_step(self, raw: dict[str, Any]) -> int:
-        if "decision" not in raw:
-            raise ServerUnavailable("the server's response has no decision")
+        if raw.get("decision") not in ("allow", "observe", "steer", "deny"):
+            raise ServerUnavailable("the server's response has no valid decision")
         return self._step_of(raw)
 
     def _refuse_if_applied(self, exc: ApiError) -> None:
@@ -130,13 +130,12 @@ class Session(_Base):
         if not self._enabled:
             return self
         try:
-            started = self._t.request("POST", self._path, {"aps": self._sensors.names})
-        except ServerUnavailable:
-            logger.warning("dome session %s not started: server unreachable; each check applies fail_mode", self.session_id)
+            self._step = self._step_of(self._t.request("POST", self._path, {"aps": self._sensors.names}))
+        except (ServerUnavailable, ApiError) as exc:
+            if isinstance(exc, ApiError) and exc.status < 500 and exc.status != 429:
+                raise self._start_error(exc) from exc
+            logger.warning("dome session %s not started (%s); each check applies fail_mode", self.session_id, exc)
             return self
-        except ApiError as exc:
-            raise self._start_error(exc) from exc
-        self._step = self._step_of(started)
         self._started = True
         return self
 
@@ -223,13 +222,12 @@ class AsyncSession(_Base):
         if not self._enabled:
             return self
         try:
-            started = await self._t.request("POST", self._path, {"aps": self._sensors.names})
-        except ServerUnavailable:
-            logger.warning("dome session %s not started: server unreachable; each check applies fail_mode", self.session_id)
+            self._step = self._step_of(await self._t.request("POST", self._path, {"aps": self._sensors.names}))
+        except (ServerUnavailable, ApiError) as exc:
+            if isinstance(exc, ApiError) and exc.status < 500 and exc.status != 429:
+                raise self._start_error(exc) from exc
+            logger.warning("dome session %s not started (%s); each check applies fail_mode", self.session_id, exc)
             return self
-        except ApiError as exc:
-            raise self._start_error(exc) from exc
-        self._step = self._step_of(started)
         self._started = True
         return self
 

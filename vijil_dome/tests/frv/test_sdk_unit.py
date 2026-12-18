@@ -634,7 +634,7 @@ def test_a_thread_whose_session_ended_continues_in_a_new_one() -> None:
     with pytest.raises(SessionEnded):
         node({"messages": []}, cfg)
     assert node({"messages": []}, cfg)["dome"]["decision"] == "allow"
-    assert guard.session(cfg).session_id == "s1.1"
+    assert guard.session(cfg).session_id.startswith("s-")
 
 
 def test_the_steer_count_restarts_after_an_allowed_event() -> None:
@@ -670,3 +670,35 @@ def test_one_threads_slow_start_does_not_hold_up_another() -> None:
     assert guard.session({"configurable": {"thread_id": "b"}}).session_id == "b"
     release.set()
     slow.join()
+
+
+def test_a_reply_with_no_valid_decision_is_unavailable_not_a_silent_pass() -> None:
+    srv = FakeServer()
+    s = client(srv, retries=0).start_session("s1")
+    srv.script = [httpx.Response(200, json={"step": 0, "decision": None})]
+    v = s.check(pay())
+    assert v.degraded and v.denied
+
+
+def test_a_server_error_at_start_defers_the_start() -> None:
+    srv = FakeServer()
+    srv.script = [httpx.Response(500, json={"error": {"code": "internal", "message": "x"}})]
+    s = client(srv, retries=0, fail_mode="allow").start_session("s1")
+    assert s.check(pay()).allowed
+
+
+def test_the_guard_keeps_no_gate_once_a_session_is_started() -> None:
+    guard = DomeGuard(client(FakeServer()))
+    guard.session({"configurable": {"thread_id": "a"}})
+    assert guard._gates == {}
+
+
+def test_two_expired_threads_never_share_a_session_id() -> None:
+    srv = FakeServer()
+    guard = DomeGuard(client(srv))
+    ids = set()
+    for thread in ("account.alpha", "account.beta"):
+        cfg = {"configurable": {"thread_id": thread}}
+        guard.session(cfg).expired = True
+        ids.add(guard.session(cfg).session_id)
+    assert len(ids) == 2 and not ids & {"account.alpha", "account.beta", "account.1"}

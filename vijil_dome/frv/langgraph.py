@@ -74,14 +74,6 @@ class _Guard:
             update.update(hook(verdict, state))
         return update
 
-    @staticmethod
-    def _next_session_id(thread: str, expired: Any) -> str:
-        """An ended session's ID cannot be started again, so a thread whose session expired continues as ``<thread>.<n>``."""
-        if expired is None:
-            return thread
-        base, _, n = expired.session_id.rpartition(".")
-        return f"{base or expired.session_id}.{int(n) + 1 if base and n.isdigit() else 1}"
-
     def _record(self, node: str, phase: str, cp: Any) -> None:
         self._placements.append({"node": node, "phase": phase, "checkpoint": cp.name, "kind": cp.kind, "sensors": list(cp.sensors)})
 
@@ -136,14 +128,18 @@ class DomeGuard(_Guard):
             if current is not None and not current.expired:
                 return current
             gate = self._gates.setdefault(thread, threading.Lock())
-        with gate:
-            with self._lock:
-                current = self._sessions.get(thread)
-            if current is None or current.expired:
-                current = self.client.start_session(self._next_session_id(thread, current))
+        try:
+            with gate:
                 with self._lock:
-                    self._sessions[thread] = current
-            return current
+                    current = self._sessions.get(thread)
+                if current is None or current.expired:
+                    current = self.client.start_session(None if current else thread)
+                    with self._lock:
+                        self._sessions[thread] = current
+                return current
+        finally:
+            with self._lock:
+                self._gates.pop(thread, None)
 
     def end(self, config: Mapping[str, Any] | None = None) -> Ended | None:
         """End this thread's session (call when the conversation is over) and return the final verdicts."""
@@ -222,12 +218,15 @@ class AsyncDomeGuard(_Guard):
         current = self._sessions.get(thread)
         if current is not None and not current.expired:
             return current
-        async with self._gates.setdefault(thread, asyncio.Lock()):
-            current = self._sessions.get(thread)
-            if current is None or current.expired:
-                current = await self.client.start_session(self._next_session_id(thread, current))
-                self._sessions[thread] = current
-            return current
+        try:
+            async with self._gates.setdefault(thread, asyncio.Lock()):
+                current = self._sessions.get(thread)
+                if current is None or current.expired:
+                    current = await self.client.start_session(None if current else thread)
+                    self._sessions[thread] = current
+                return current
+        finally:
+            self._gates.pop(thread, None)
 
     async def end(self, config: Mapping[str, Any] | None = None) -> Ended | None:
         thread = self._session_id(config)
