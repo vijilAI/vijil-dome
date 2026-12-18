@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import threading
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from vijil_dome.frv.errors import SessionEnded
@@ -54,12 +55,21 @@ def _require_events(before: Any, before_event: Any, after: Any, after_event: Any
         raise ValueError("an after checkpoint needs after_event")
 
 
+@dataclass
+class _Gate:
+    """Serializes starting one thread's session; dropped when its last holder or waiter is done."""
+
+    lock: Any
+    users: int = 0
+
+
 class _Guard:
     """What the sync and async guards share: the state each verdict leaves, and the router."""
 
     def __init__(self, session_id: Callable[[Mapping[str, Any] | None], str]) -> None:
         self._session_id = session_id
         self._placements: list[dict[str, Any]] = []
+        self._gates: dict[str, _Gate] = {}
 
     @staticmethod
     def _update(verdict: Verdict, state: State, key: str, hook: Callable[[Verdict, State], dict[str, Any]] | None = None,
@@ -73,6 +83,11 @@ class _Guard:
         if hook and (verdict.blocked if on_any_block else verdict.steered):
             update.update(hook(verdict, state))
         return update
+
+    def _release(self, thread: str, gate: _Gate) -> None:
+        gate.users -= 1
+        if gate.users == 0 and self._gates.get(thread) is gate:
+            del self._gates[thread]
 
     def _record(self, node: str, phase: str, cp: Any) -> None:
         self._placements.append({"node": node, "phase": phase, "checkpoint": cp.name, "kind": cp.kind, "sensors": list(cp.sensors)})
@@ -118,7 +133,6 @@ class DomeGuard(_Guard):
         super().__init__(session_id)
         self.client = client
         self._sessions: dict[str, Session] = {}
-        self._gates: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
 
     def session(self, config: Mapping[str, Any] | None = None) -> Session:
@@ -127,9 +141,10 @@ class DomeGuard(_Guard):
             current = self._sessions.get(thread)
             if current is not None and not current.expired:
                 return current
-            gate = self._gates.setdefault(thread, threading.Lock())
+            gate = self._gates.setdefault(thread, _Gate(threading.Lock()))
+            gate.users += 1
         try:
-            with gate:
+            with gate.lock:
                 with self._lock:
                     current = self._sessions.get(thread)
                 if current is None or current.expired:
@@ -139,7 +154,7 @@ class DomeGuard(_Guard):
                 return current
         finally:
             with self._lock:
-                self._gates.pop(thread, None)
+                self._release(thread, gate)
 
     def end(self, config: Mapping[str, Any] | None = None) -> Ended | None:
         """End this thread's session (call when the conversation is over) and return the final verdicts."""
@@ -211,22 +226,23 @@ class AsyncDomeGuard(_Guard):
         super().__init__(session_id)
         self.client = client
         self._sessions: dict[str, AsyncSession] = {}
-        self._gates: dict[str, asyncio.Lock] = {}
 
     async def session(self, config: Mapping[str, Any] | None = None) -> AsyncSession:
         thread = self._session_id(config)
         current = self._sessions.get(thread)
         if current is not None and not current.expired:
             return current
+        gate = self._gates.setdefault(thread, _Gate(asyncio.Lock()))
+        gate.users += 1
         try:
-            async with self._gates.setdefault(thread, asyncio.Lock()):
+            async with gate.lock:
                 current = self._sessions.get(thread)
                 if current is None or current.expired:
                     current = await self.client.start_session(None if current else thread)
                     self._sessions[thread] = current
                 return current
         finally:
-            self._gates.pop(thread, None)
+            self._release(thread, gate)
 
     async def end(self, config: Mapping[str, Any] | None = None) -> Ended | None:
         thread = self._session_id(config)

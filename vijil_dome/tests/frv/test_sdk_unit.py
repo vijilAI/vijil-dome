@@ -702,3 +702,37 @@ def test_two_expired_threads_never_share_a_session_id() -> None:
         guard.session(cfg).expired = True
         ids.add(guard.session(cfg).session_id)
     assert len(ids) == 2 and not ids & {"account.alpha", "account.beta", "account.1"}
+
+
+def test_a_failed_recovery_start_applies_fail_mode() -> None:
+    srv = FakeServer()
+    s = client(srv, retries=0, fail_mode="allow").start_session("s1")
+    srv.script = [httpx.Response(404, json={"error": {"code": "session_not_started", "message": "x"}}), httpx.ConnectError("down")]
+    assert s.check(pay()).degraded
+
+
+def test_waiters_keep_one_gate_even_when_the_first_start_fails() -> None:
+    import threading
+    import time
+
+    c = client(FakeServer())
+    guard = DomeGuard(c)
+    release = threading.Event()
+    cfg = {"configurable": {"thread_id": "a"}}
+
+    def failing_start(session_id=None):
+        release.wait(5)
+        raise MissingSensors(["x"])
+
+    c.start_session = failing_start  # type: ignore[method-assign]
+    threads = [threading.Thread(target=lambda: pytest.raises(MissingSensors, guard.session, cfg)) for _ in range(2)]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not (guard._gates.get("a") and guard._gates["a"].users == 2):
+        time.sleep(0.01)
+    assert len(guard._gates) == 1 and guard._gates["a"].users == 2
+    release.set()
+    for t in threads:
+        t.join()
+    assert guard._gates == {}

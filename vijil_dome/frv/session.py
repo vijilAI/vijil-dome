@@ -205,6 +205,8 @@ class Session(_Base):
                 elif exc.code == "session_not_started":
                     self._started = False
                     self.start()
+                    if not self._started:
+                        raise ServerUnavailable(f"session {self.session_id} could not be restarted") from exc
                 else:
                     raise
         raise AssertionError("unreachable")
@@ -299,6 +301,8 @@ class AsyncSession(_Base):
                 elif exc.code == "session_not_started":
                     self._started = False
                     await self.start()
+                    if not self._started:
+                        raise ServerUnavailable(f"session {self.session_id} could not be restarted") from exc
                 else:
                     raise
         raise AssertionError("unreachable")
