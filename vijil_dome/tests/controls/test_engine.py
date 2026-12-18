@@ -488,9 +488,8 @@ class TestOnError:
         )
         engine = ControlEngine([ctrl])
         result = await engine.evaluate(_step(input_="x"), stage="pre")
-        # Missing path returns MISSING -> leaf returns False -> not triggered
-        # This is NOT an error, it's a missing path. Test actual error:
-        assert result.permitted is True
+        assert result.action == "deny"
+        assert "did not resolve" in result.matches[0].error
 
     @pytest.mark.asyncio
     async def test_fail_open_passes_on_error(self):

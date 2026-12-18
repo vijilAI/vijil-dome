@@ -52,6 +52,14 @@ def run_sync(coro: Coroutine[Any, Any, T]) -> T:
     return asyncio.run(coro)
 
 
+class EvaluatorError(Exception):
+    """An evaluator could not judge a value."""
+
+
+class _NotApplicable(EvaluatorResult):
+    """A leaf with nothing to judge at this stage."""
+
+
 class ControlEngine:
     """Evaluates a set of controls against a :class:`Step`.
 
@@ -63,6 +71,19 @@ class ControlEngine:
     The ``on_error`` field on each control's action determines
     failure semantics: ``fail_closed`` treats evaluator errors as a
     match (blocks), ``fail_open`` treats them as a non-match (passes).
+    An evaluator has errored if it raises, or if its result carries
+    error metadata.  A selector path that is absent from the step's
+    content counts as an error too; to apply a control only when a field
+    is present, gate it with a precondition leaf and set
+    ``skip_on_missing_condition``.  In a composite condition, ``on_error`` applies only
+    when the errored leaf could change the outcome: a true ``or`` child or
+    a false ``and`` child decides the result on its own.
+
+    A leaf that reads the other stage's side of the step is not
+    applicable.  That is neither true nor false, so ``not`` cannot turn
+    it into a match, and it makes its group not applicable unless another
+    child settles the result.  A control that is not applicable does not
+    trigger.
     """
 
     def __init__(self, controls: list[Control] | None = None) -> None:
@@ -179,7 +200,7 @@ class ControlEngine:
         # Phase 1: deny controls with cancel-on-deny
         if deny_controls:
             deny_matches = await self._evaluate_with_cancel_on_deny(
-                deny_controls, step, step_data
+                deny_controls, step, step_data, stage
             )
             matches.extend(deny_matches)
             for m in deny_matches:
@@ -194,7 +215,7 @@ class ControlEngine:
         # Phase 2: steer / observe controls in parallel
         if other_controls:
             other_matches = await asyncio.gather(
-                *(self._evaluate_control(c, step, step_data)
+                *(self._evaluate_control(c, step, step_data, stage)
                   for c in other_controls)
             )
             matches.extend(other_matches)
@@ -255,11 +276,11 @@ class ControlEngine:
 
     async def _evaluate_with_cancel_on_deny(
         self, controls: list[Control], step: Step,
-        step_data: dict[str, Any],
+        step_data: dict[str, Any], stage: Literal["pre", "post"],
     ) -> list[ControlMatch]:
         tasks: dict[asyncio.Task[ControlMatch], Control] = {}
         for c in controls:
-            task = asyncio.create_task(self._evaluate_control(c, step, step_data))
+            task = asyncio.create_task(self._evaluate_control(c, step, step_data, stage))
             tasks[task] = c
 
         results: list[ControlMatch] = []
@@ -313,6 +334,7 @@ class ControlEngine:
     async def _evaluate_control(
         self, control: Control, step: Step,
         step_data: dict[str, Any] | None = None,
+        stage: Literal["pre", "post"] = "pre",
     ) -> ControlMatch:
         start = time.monotonic()
         if step_data is None:
@@ -327,16 +349,19 @@ class ControlEngine:
                 result = await self._evaluate_leaf_result(
                     control.condition, step, step_data,
                     skip_on_missing=control.skip_on_missing_condition,
+                    stage=stage,
                 )
                 triggered = result.matched
                 confidence = result.confidence
                 metadata = result.metadata
                 message = result.message
             else:
-                triggered = await self._evaluate_condition(
+                outcome = await self._evaluate_condition(
                     control.condition, step, step_data,
                     skip_on_missing=control.skip_on_missing_condition,
+                    stage=stage,
                 )
+                triggered = outcome is True
                 confidence = 1.0
                 metadata = {}
                 message = ""
@@ -375,66 +400,106 @@ class ControlEngine:
         self, node: ConditionNode, step: Step,
         step_data: dict[str, Any],
         skip_on_missing: bool = False,
-    ) -> bool:
+        stage: Literal["pre", "post"] = "pre",
+    ) -> bool | None:
+        """True or False, or None if the node is not applicable at *stage*."""
         if node.is_leaf():
-            return await self._evaluate_leaf(node, step, step_data, skip_on_missing)
+            return await self._evaluate_leaf(node, step, step_data, skip_on_missing, stage)
 
         if node.and_ is not None:
-            if node.early_exit:
-                for child in node.and_:
-                    if not await self._evaluate_condition(child, step, step_data, skip_on_missing):
-                        return False
-                return True
-            results = await asyncio.gather(
-                *(self._evaluate_condition(child, step, step_data, skip_on_missing)
-                  for child in node.and_)
+            return await self._evaluate_group(
+                node.and_, False, node.early_exit, step, step_data, skip_on_missing, stage
             )
-            return all(results)
 
         if node.or_ is not None:
-            if node.early_exit:
-                for child in node.or_:
-                    if await self._evaluate_condition(child, step, step_data, skip_on_missing):
-                        return True
-                return False
-            results = await asyncio.gather(
-                *(self._evaluate_condition(child, step, step_data, skip_on_missing)
-                  for child in node.or_)
+            return await self._evaluate_group(
+                node.or_, True, node.early_exit, step, step_data, skip_on_missing, stage
             )
-            return any(results)
 
         if node.not_ is not None:
-            return not await self._evaluate_condition(node.not_, step, step_data, skip_on_missing)
+            negated = await self._evaluate_condition(
+                node.not_, step, step_data, skip_on_missing, stage
+            )
+            return None if negated is None else not negated
 
         raise ValueError("ConditionNode is neither leaf nor composite")
+
+    async def _evaluate_group(
+        self, children: list[ConditionNode], decisive: bool, early_exit: bool,
+        step: Step, step_data: dict[str, Any], skip_on_missing: bool,
+        stage: Literal["pre", "post"],
+    ) -> bool | None:
+        """Evaluate ``and`` (*decisive* is False) or ``or`` (*decisive* is True).
+
+        A child equal to *decisive* settles the group. Failing that, an ``or``
+        raises a child's error before reporting not applicable, since the
+        errored child might have matched; an ``and`` with a child that is not
+        applicable cannot match, so it reports that first.
+        """
+        def evaluation(child: ConditionNode) -> Coroutine[Any, Any, bool | None]:
+            return self._evaluate_condition(child, step, step_data, skip_on_missing, stage)
+
+        outcomes: list[bool | BaseException | None] = []
+        if early_exit:
+            for child in children:
+                try:
+                    matched = await evaluation(child)
+                except Exception as exc:
+                    outcomes.append(exc)
+                    continue
+                if matched is decisive:
+                    return decisive
+                outcomes.append(matched)
+        else:
+            outcomes = await asyncio.gather(
+                *(evaluation(child) for child in children), return_exceptions=True
+            )
+
+        if any(outcome is decisive for outcome in outcomes):
+            return decisive
+        not_applicable = any(outcome is None for outcome in outcomes)
+        if not_applicable and not decisive:
+            return None
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        return None if not_applicable else not decisive
 
     async def _evaluate_leaf(
         self, node: ConditionNode, step: Step,
         step_data: dict[str, Any],
         skip_on_missing: bool = False,
-    ) -> bool:
-        result = await self._evaluate_leaf_result(node, step, step_data, skip_on_missing)
-        return result.matched
+        stage: Literal["pre", "post"] = "pre",
+    ) -> bool | None:
+        result = await self._evaluate_leaf_result(node, step, step_data, skip_on_missing, stage)
+        return None if isinstance(result, _NotApplicable) else result.matched
 
     async def _evaluate_leaf_result(
         self, node: ConditionNode, step: Step,
         step_data: dict[str, Any],
         skip_on_missing: bool = False,
+        stage: Literal["pre", "post"] = "pre",
     ) -> EvaluatorResult:
         if node.selector is None or node.evaluator is None:
             raise ValueError(
                 "Leaf condition must have both selector and evaluator"
             )
 
+        if not node.precondition and _stage_lacks_root(step_data, node.selector, stage):
+            return _NotApplicable(matched=False, message="Nothing to judge at this stage")
+
         value = resolve(step, node.selector, _step_data=step_data)
         if value is MISSING:
             if node.precondition:
                 return self._unresolved_precondition("Selector did not resolve", skip_on_missing)
-            return EvaluatorResult(matched=False, message="Selector did not resolve")
+            raise EvaluatorError(f"Selector {node.selector!r} did not resolve")
 
         evaluator = self._get_evaluator(node.evaluator.name)
         if not node.precondition:
-            return await evaluator.evaluate(value, node.evaluator.config)
+            result = await evaluator.evaluate(value, node.evaluator.config)
+            if _reports_error(result):
+                raise EvaluatorError(f"{node.evaluator.name}: {result.message}")
+            return result
 
         # An evaluator that cannot judge the value counts as missing context, not as on_error.
         try:
@@ -442,7 +507,7 @@ class ControlEngine:
         except Exception as exc:
             logger.warning("Precondition evaluator %s raised: %s", node.evaluator.name, exc)
             return self._unresolved_precondition(f"Evaluator error: {exc}", skip_on_missing)
-        if any(result.metadata.get(key) for key in _EVALUATOR_ERROR_METADATA_KEYS):
+        if _reports_error(result):
             return self._unresolved_precondition(result.message, skip_on_missing)
         return result
 
@@ -462,6 +527,26 @@ class ControlEngine:
 
 
 _EVALUATOR_ERROR_METADATA_KEYS = ("error", "schema_error")
+
+
+def _stage_lacks_root(
+    step_data: dict[str, Any], selector: str, stage: Literal["pre", "post"]
+) -> bool:
+    """True if *selector* reads the other stage's side and the step has none.
+
+    There is no output before the call, and an output check need not carry
+    the input. A null on the side being checked is not exempt.
+    """
+    root = selector.split(".")[0].split("[")[0]
+    other_side = "output" if stage == "pre" else "input"
+    return root == other_side and step_data.get(root) is None
+
+
+def _reports_error(result: EvaluatorResult) -> bool:
+    """True if the evaluator returned a failure instead of raising it."""
+    return any(
+        result.metadata.get(key) is not None for key in _EVALUATOR_ERROR_METADATA_KEYS
+    )
 
 
 def _safe_regex_search(pattern: str, text: str) -> re.Match[str] | None:
