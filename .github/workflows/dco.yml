@@ -1,0 +1,12 @@
+name: DCO Check
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    uses: vijilAI/.github/.github/workflows/dco.yml@main
