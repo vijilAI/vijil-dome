@@ -23,6 +23,7 @@ from collections.abc import Callable
 from typing import Any
 
 MAX_DEPTH = 8
+_NOT_A_BUILTIN = object()
 _SKIPPED_FIELDS = frozenset({"type_comment", "type_params", "returns", "annotation", "kind"})
 _LIBRARY_PATHS = tuple(path for key in ("stdlib", "platstdlib", "purelib", "platlib") if (path := sysconfig.get_paths().get(key)))
 
@@ -115,11 +116,11 @@ def _is_project_code(obj: Any) -> bool:
 
 
 def _methods(cls: type) -> list[types.FunctionType]:
-    """The functions a class body defines, through staticmethod, classmethod and property."""
+    """The functions a class body defines, through staticmethod, classmethod and property; not ones a decorator generated or the interpreter supplied (dataclass methods, 3.14 annotation functions)."""
     found: list[types.FunctionType] = []
     for member in vars(cls).values():
         for candidate in (member, getattr(member, "__func__", None), getattr(member, "fget", None), getattr(member, "fset", None), getattr(member, "fdel", None)):
-            if isinstance(candidate, types.FunctionType):
+            if isinstance(candidate, types.FunctionType) and candidate.__name__ != "__annotate__" and not candidate.__code__.co_filename.startswith("<") and _is_project_code(candidate):
                 found.append(candidate)
     return found
 
@@ -132,20 +133,27 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (set, frozenset)):
         return [type(value).__name__, sorted((_plain(item) for item in value), key=repr)]
     if isinstance(value, dict):
-        return ["dict", sorted(([_plain(k), _plain(v)] for k, v in value.items()), key=repr)]
+        return ["dict", [[_plain(k), _plain(v)] for k, v in value.items()]]
     raise TypeError(type(value).__name__)
 
 
-def _dependency(value: Any, seen: set[Any], depth: int) -> Any:
+def _dependency(value: Any, seen: set[Any], depth: int, used: frozenset[str] = frozenset()) -> Any:
     if isinstance(value, types.FunctionType) and _is_project_code(value):
         return _function(value, seen, depth + 1)
     if isinstance(value, type) and _is_project_code(value):
         return _class(value, seen, depth + 1)
     if isinstance(value, types.ModuleType):
-        return ["module", value.__name__]
+        if not _is_project_code(value):
+            return ["module", value.__name__]
+        if depth > MAX_DEPTH:
+            return ["cycle", value.__name__]
+        return ["module", value.__name__, {n: _dependency(getattr(value, n), seen, depth + 1) for n in sorted(used) if hasattr(value, n)}]
     try:
         return ["value", _plain(value)]
     except TypeError:
+        module, qualname = getattr(value, "__module__", None), getattr(value, "__qualname__", None)
+        if module and qualname:
+            return ["ref", module, qualname]
         return ["object", f"{getattr(type(value), '__module__', '')}.{type(value).__qualname__}"]
 
 
@@ -164,8 +172,9 @@ def _function(fn: types.FunctionType, seen: set[Any], depth: int) -> Any:
     seen = seen | {fn.__code__}
     closure = {name: cell.cell_contents for name, cell in zip(fn.__code__.co_freevars, fn.__closure__ or (), strict=True)}
     scope = {**vars(builtins), **fn.__globals__, **closure}
-    names = sorted(n for n in _names_used(fn.__code__) | set(closure) if n in scope and n not in vars(builtins))
-    deps = {name: _dependency(scope[name], seen, depth) for name in names}
+    used = frozenset(_names_used(fn.__code__))
+    names = sorted(n for n in used | set(closure) if n in scope and scope[n] is not vars(builtins).get(n, _NOT_A_BUILTIN))
+    deps = {name: _dependency(scope[name], seen, depth, used) for name in names}
     defaults = [_dependency(v, seen, depth) for v in fn.__defaults__ or ()]
     kw_defaults = {k: _dependency(v, seen, depth) for k, v in sorted((fn.__kwdefaults__ or {}).items())}
     return ["function", _own_tree(fn.__code__), deps, defaults, kw_defaults]

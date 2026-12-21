@@ -141,6 +141,50 @@ def test_a_helper_defined_below_a_registered_sensor_is_part_of_the_fingerprint(t
     assert registered("event.amount > 1") != registered("event.amount > 2")
 
 
+def test_the_order_of_a_dict_a_sensor_iterates_is_part_of_the_fingerprint(tmp_path: Path) -> None:
+    source = "CHOICES = {'a': 1, 'b': 2}\n\ndef is_big(event):\n    return next(iter(CHOICES))\n"
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("{'a': 1, 'b': 2}", "{'b': 2, 'a': 1}"))
+
+
+def test_a_project_module_a_sensor_calls_into_is_part_of_the_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def digest(helper: str, name: str) -> str:
+        (tmp_path / f"{name}.py").write_text(f"LIMIT = 1\n\ndef is_pay(event):\n    return {helper}\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        return fingerprint_of(tmp_path, f"import {name}\n\ndef is_big(event):\n    return {name}.is_pay(event)\n")
+
+    assert digest("event.tool == 'pay'", "rules_one") != digest("event.tool == 'refund'", "rules_two")
+    assert digest("event.tool == 'pay'", "rules_three") == digest("event.tool == 'pay'", "rules_three")
+
+
+def test_a_closure_variable_named_like_a_builtin_is_part_of_the_fingerprint(tmp_path: Path) -> None:
+    source = "def make(filter):\n    def is_big(event):\n        return filter(event)\n    return is_big\n\ndef filter(event):\n    return event.x > 1\n\nis_big = make(filter)\n"
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("> 1", "> 2"))
+
+
+def test_a_different_library_callable_under_the_same_name_changes_the_fingerprint(tmp_path: Path) -> None:
+    source = "from math import floor as convert\n\ndef is_big(event):\n    return convert(event.x) > 1\n"
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("floor", "ceil"))
+
+
+def test_a_dataclass_a_sensor_uses_is_fingerprinted(tmp_path: Path) -> None:
+    source = ("from dataclasses import dataclass\n\n@dataclass\nclass Limit:\n    amount: int = 100\n\n"
+              "def is_big(event):\n    return event.amount > Limit().amount\n")
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("= 100", "= 101"))
+
+
+def test_sensor_files_with_the_same_ap_name_in_two_folders_keep_their_own_fingerprints(tmp_path: Path) -> None:
+    from vijil_dome.frv import load_sensors
+
+    folders = {}
+    for name, amount in (("one", 1), ("two", 2)):
+        folders[name] = tmp_path / name
+        folders[name].mkdir()
+        (folders[name] / "big.py").write_text(f"class Rule:\n    def holds(self, event):\n        return event.amount > {amount}\n\ndef big(event):\n    return Rule().holds(event)\n")
+    one, two = (load_sensors(folders[n]).fingerprints for n in ("one", "two"))
+    again = load_sensors(folders["one"]).fingerprints
+    assert one["big"] != two["big"] and again == one
+
+
 def test_a_recursive_helper_does_not_loop(tmp_path: Path) -> None:
     recursive = "def helper(n):\n    return n if n < 1 else helper(n - 1)\n\ndef is_big(event):\n    return helper(event.n)\n"
     assert fingerprint_of(tmp_path, recursive).startswith("sha256:")

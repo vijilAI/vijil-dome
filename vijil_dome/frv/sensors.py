@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import inspect
+import itertools
 import json
 import logging
 import re
@@ -20,6 +21,7 @@ from vijil_dome.frv.models import EVENT_KINDS, Event
 logger = logging.getLogger(__name__)
 
 FAILED = "failed"
+_LOADED = itertools.count()
 _AP_NAME = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
@@ -154,7 +156,7 @@ def load_sensors(sensors_dir: str | Path, policy: str | Path | None = None, *, r
         if targets and ap not in targets:
             logger.info("skipping %s: the policy has no AP of that name", path.name)
             continue
-        spec = importlib.util.spec_from_file_location(f"_dome_sensor_{ap}", path)
+        spec = importlib.util.spec_from_file_location(f"_dome_sensor_{ap}_{next(_LOADED)}", path)
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot load sensor file {path}")
         module = importlib.util.module_from_spec(spec)
