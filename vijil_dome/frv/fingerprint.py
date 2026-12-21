@@ -134,7 +134,7 @@ class _Walk:
         if isinstance(value, functools.partial):
             keywords = {k: self.dependency(v, seen, inner) for k, v in sorted(value.keywords.items())}
             return ["partial", self.dependency(value.func, seen, inner), [self.dependency(a, seen, inner) for a in value.args], keywords]
-        if not isinstance(value, (type, types.FunctionType)) and callable(getattr(value, "__wrapped__", None)):
+        if not isinstance(value, type) and not self.is_project(type(value)) and callable(getattr(value, "__wrapped__", None)):
             return ["wrapped", self.dependency(value.__wrapped__, seen, inner)]
         if isinstance(value, re.Pattern):
             return ["pattern", repr(value.pattern), value.flags]

@@ -283,6 +283,30 @@ def test_cached_partial_and_bound_helpers_are_part_of_the_fingerprint(tmp_path: 
     assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace(old, new))
 
 
+def test_a_library_decorator_does_not_hide_the_helper_body(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "libwrap.py").write_text(
+        "import functools\n\ndef retry(fn):\n    @functools.wraps(fn)\n    def inner(*a, **k):\n        return fn(*a, **k)\n    return inner\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source = "from libwrap import retry\n\n@retry\ndef over(n):\n    return n > 100\n\ndef is_big(event):\n    return over(event.n)\n"
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("> 100", "> 1000"))
+
+
+def test_a_decorator_class_instance_keeps_its_own_class_and_state(tmp_path: Path) -> None:
+    source = (
+        "import functools\n\nclass Threshold:\n    def __init__(self, fn, limit):\n        functools.update_wrapper(self, fn)\n"
+        "        self.fn = fn\n        self.limit = limit\n    def __call__(self, n):\n        return self.fn(n) > self.limit\n\n"
+        "def score(n):\n    return n\n\nCHECK = Threshold(score, limit=100)\n\ndef is_big(event):\n    return CHECK(event.n)\n"
+    )
+    base = fingerprint_of(tmp_path, source)
+    assert base != fingerprint_of(tmp_path, source.replace("limit=100", "limit=200"))
+    assert base != fingerprint_of(tmp_path, source.replace("> self.limit", ">= self.limit"))
+
+
+def test_a_mismatch_error_names_the_packages_setting() -> None:
+    assert "packages" in str(SensorMismatch(["pay"]))
+
+
 def test_slot_backed_instance_state_is_part_of_the_fingerprint(tmp_path: Path) -> None:
     source = (
         "class Base:\n    __slots__ = ('floor',)\n\n"

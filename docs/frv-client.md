@@ -160,7 +160,8 @@ session.handshake.unused      # APs you registered that no policy reads: usually
   decorators and the sensor's own name do not change it. It is the same on every Python version.
 * Only code in the sensor's own top-level package is hashed, plus any package you name with
   `SensorRegistry(packages=[...])` or `--package`. It does not depend on where anything is installed, so a helper in
-  another package of yours must be named, or the digest sees only its name. Libraries are never hashed: upgrading one
+  another package of yours must be named, or the digest sees only its name. Pin and runtime must name the same packages: a
+  mismatch looks like changed code and is refused as `SensorMismatch`. Libraries are never hashed: upgrading one
   does not change it. A sensor with no source (a builtin, a callable object, code made by `exec`) has no fingerprint;
   declare one with `@sensors.sensor("ap", fingerprint="sha256:...")` to pin it anyway.
 * Write the digests into the policy with `python -m vijil_dome.frv.pin policy.yaml sensors/` (or `pin_sensors(policy, sensors)`
