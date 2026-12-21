@@ -199,6 +199,7 @@ def test_a_module_reached_through_another_module_is_part_of_the_fingerprint(tmp_
     ("class Rule:\n    def holds(self, e):\n        return e.n > 1\n\nRULE = Rule()\n\ndef is_big(event):\n    return RULE.holds(event)\n", "> 1", "> 2"),
     ("class Rule:\n    def __init__(self):\n        self.limit = 1\n\nRULE = Rule()\n\ndef is_big(event):\n    return event.n > RULE.limit\n", "= 1", "= 2"),
     ("import re\nPATTERN = re.compile('a+')\n\ndef is_big(event):\n    return PATTERN.search(event.text)\n", "a+", "b+"),
+    ("import re\nPATTERN = re.compile(b'a+')\n\ndef is_big(event):\n    return PATTERN.search(event.data)\n", "a+", "b+"),
     ("def one(e):\n    return e.n > 1\n\nTABLE = {'big': one}\n\ndef is_big(event):\n    return TABLE['big'](event)\n", "> 1", "> 2"),
 ])
 def test_values_a_sensor_uses_are_part_of_the_fingerprint(tmp_path: Path, source: str, old: str, new: str) -> None:

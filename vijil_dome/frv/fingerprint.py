@@ -145,7 +145,7 @@ def _dependency(value: Any, seen: set[Any], depth: int, used: frozenset[str] = f
             return ["module", value.__name__]
         return ["module", value.__name__, {n: _dependency(getattr(value, n), seen, inner, used) for n in sorted(used) if hasattr(value, n)}]
     if isinstance(value, re.Pattern):
-        return ["pattern", value.pattern, value.flags]
+        return ["pattern", repr(value.pattern), value.flags]
     if isinstance(value, (list, tuple)):
         return [type(value).__name__, [_dependency(item, seen, inner) for item in value]]
     if isinstance(value, (set, frozenset)):
