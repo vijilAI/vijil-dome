@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from typing import Any
-from urllib.parse import quote
 
 from google.adk.agents import SequentialAgent
 from google.adk.agents.base_agent import BaseAgent
@@ -39,7 +41,10 @@ def ends_invocation(agent: Any) -> bool:
 
 
 def conversation_key(app_name: str, user_id: str, session_id: str) -> str:
-    return "/".join(quote(part, safe="") for part in (app_name, user_id, session_id))
+    """A server session ID for an ADK session: its readable ID, and a digest of all three parts so that equal
+    session IDs under different apps or users, or IDs with characters the server refuses, never collide."""
+    digest = hashlib.sha256(json.dumps([app_name, user_id, session_id]).encode()).hexdigest()[:24]
+    return f"{re.sub(r'[^A-Za-z0-9._:-]', '_', session_id)[:64]}-{digest}"
 
 
 def model_text(message: str) -> types.Content:
