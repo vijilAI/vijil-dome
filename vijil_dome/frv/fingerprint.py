@@ -183,12 +183,18 @@ class _Walk:
         return ["function", _own_tree(fn.__code__), deps, defaults, kw_defaults]
 
 
+def _slot_name(cls: type, name: str) -> str:
+    """The attribute a slot is stored under: Python mangles ``__name`` into ``_Class__name``."""
+    return f"_{cls.__name__.lstrip('_')}{name}" if name.startswith("__") and not name.endswith("__") else name
+
+
 def _state(instance: Any) -> dict[str, Any]:
-    """The attributes an instance holds: its ``__dict__`` and every initialized slot up its class hierarchy."""
-    state = dict(getattr(instance, "__dict__", {}))
+    """What an instance holds: its ``__dict__`` and every initialized slot up its class hierarchy, without the
+    metadata ``update_wrapper`` copies in, which names the module the sensor happened to be loaded as."""
+    state = {k: v for k, v in getattr(instance, "__dict__", {}).items() if k not in functools.WRAPPER_ASSIGNMENTS}
     for cls in type(instance).__mro__:
         slots = cls.__dict__.get("__slots__", ())
-        for name in [slots] if isinstance(slots, str) else slots:
+        for name in map(lambda n: _slot_name(cls, n), [slots] if isinstance(slots, str) else slots):
             if name not in ("__dict__", "__weakref__") and hasattr(instance, name):
                 state[name] = getattr(instance, name)
     return state

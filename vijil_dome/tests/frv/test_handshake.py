@@ -248,6 +248,22 @@ def test_identical_sensor_files_loaded_twice_have_the_same_fingerprint(tmp_path:
     assert digests[0] == digests[1]
 
 
+def test_decorator_class_instances_loaded_twice_have_the_same_fingerprint(tmp_path: Path) -> None:
+    from vijil_dome.frv import load_sensors
+
+    source = (
+        "import functools\n\nclass Threshold:\n    def __init__(self, fn, limit):\n        functools.update_wrapper(self, fn)\n"
+        "        self.fn = fn\n        self.limit = limit\n    def __call__(self, n):\n        return self.fn(n) > self.limit\n\n"
+        "def score(n):\n    return n\n\nCHECK = Threshold(score, limit=100)\n\ndef big(event):\n    return CHECK(event.n)\n"
+    )
+    digests = []
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "big.py").write_text(source)
+        digests.append(load_sensors(tmp_path / name).fingerprints["big"])
+    assert digests[0] == digests[1]
+
+
 def test_a_module_outside_the_sensors_package_counts_only_when_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def digest(body: str, packages: tuple[str, ...]) -> str:
         (tmp_path / "other_helper.py").write_text(f"def is_pay(event):\n    return {body}\n")
@@ -312,6 +328,17 @@ def test_slot_backed_instance_state_is_part_of_the_fingerprint(tmp_path: Path) -
         "class Base:\n    __slots__ = ('floor',)\n\n"
         "class Rule(Base):\n    __slots__ = ('limit',)\n    def __init__(self, limit, floor):\n        self.limit = limit\n        self.floor = floor\n\n"
         "RULE = Rule(100, 1)\n\ndef is_big(event):\n    return event.n > RULE.limit and event.n > RULE.floor\n"
+    )
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("Rule(100, 1)", "Rule(200, 1)"))
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("Rule(100, 1)", "Rule(100, 2)"))
+
+
+def test_private_slot_state_is_part_of_the_fingerprint(tmp_path: Path) -> None:
+    source = (
+        "class Base:\n    __slots__ = ('__floor',)\n    def floor(self):\n        return self.__floor\n\n"
+        "class Rule(Base):\n    __slots__ = ('__limit',)\n    def __init__(self, limit, floor):\n        self.__limit = limit\n        self._Base__floor = floor\n"
+        "    def limit(self):\n        return self.__limit\n\n"
+        "RULE = Rule(100, 1)\n\ndef is_big(event):\n    return event.n > RULE.limit() and event.n > RULE.floor()\n"
     )
     assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("Rule(100, 1)", "Rule(200, 1)"))
     assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("Rule(100, 1)", "Rule(100, 2)"))
