@@ -28,6 +28,17 @@ class MissingSensors(DomeNormsError):
         self.aps = aps
 
 
+class SensorMismatch(DomeNormsError):
+    """These sensors are not the ones the policy was written against. ``aps`` lists them."""
+
+    def __init__(self, aps: list[str]) -> None:
+        super().__init__(
+            f"sensor(s) differ from the ones the policy was written against: {', '.join(aps)} "
+            "(if the code is unchanged, check that SensorRegistry(packages=...) matches the --package used to pin)"
+        )
+        self.aps = aps
+
+
 class SessionEnded(ApiError):
     """The session has ended (or expired). Start a new one."""
 

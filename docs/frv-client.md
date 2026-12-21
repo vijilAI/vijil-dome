@@ -141,6 +141,37 @@ agent chooses what to do next. With a chat model, `steer_as_tool_message` answer
 the message so the model reads it as the tool's result. `router(max_steers=3)` stops an agent that keeps
 retrying a held-back action by sending it to `deny` instead.
 
+## The handshake at session start
+
+Starting a session is also a check that this agent's sensors are the ones the policy was written against. The SDK sends
+the AP names and a fingerprint per sensor; the server answers with what it checked.
+
+```python
+session = dome.start_session()
+session.handshake.required    # the APs the policies read
+session.handshake.verified    # those whose sensor fingerprint matched the policy's sensor_digest
+session.handshake.unchecked   # required APs the policy does not pin to a fingerprint
+session.handshake.unused      # APs you registered that no policy reads: usually a misspelling (also logged)
+```
+
+* A fingerprint is `sha256:` plus a hash of the sensor's syntax tree and the code it uses: the helpers, classes and
+  constants it reads (including through `functools.cache`, `partial` and bound methods), its default argument values, the
+  modules it imports (by name) and the function a wrapper closes over. Comments, docstrings, annotations, formatting,
+  decorators and the sensor's own name do not change it. It is the same on every Python version.
+* Only code in the sensor's own top-level package is hashed, plus any package you name with
+  `SensorRegistry(packages=[...])` or `--package`. It does not depend on where anything is installed, so a helper in
+  another package of yours must be named, or the digest sees only its name. Pin and runtime must name the same packages: a
+  mismatch looks like changed code and is refused as `SensorMismatch`. Libraries are never hashed: upgrading one
+  does not change it. A sensor with no source (a builtin, a callable object, code made by `exec`) has no fingerprint;
+  declare one with `@sensors.sensor("ap", fingerprint="sha256:...")` to pin it anyway.
+* Write the digests into the policy with `python -m vijil_dome.frv.pin policy.yaml sensors/` (or `pin_sensors(policy, sensors)`
+  for sensors you register yourself), after the sensors are written and before the policy is signed. `--check` changes
+  nothing and exits 1 when a digest is missing or out of date, for CI in the repo that holds the sensors. It refuses a python
+  AP that has no sensor or no fingerprint. A YAML policy loses its comments when rewritten.
+* The check applies to APs whose policy entry sets `sensor_digest`. The others are not checked.
+* A mismatch raises `SensorMismatch` (`.aps`) and a missing sensor `MissingSensors`. A refused handshake is not
+  softened by `fail_mode`: the agent does not run uncovered. An unreachable server is still handled by `fail_mode`.
+
 ## Strands and Google ADK
 
 Both frameworks run callbacks around the model and tools, so the guard is installed once instead of per node. Say where each checkpoint runs with `Placements`, then pass the adapter to the agent.
@@ -175,15 +206,16 @@ app = App(name="shop", root_agent=root, plugins=[DomePlugin(client, placements)]
 
 Every event carries `agent`, the name of the agent that produced it (Strands `Agent(name=...)`, the ADK agent's name; for LangGraph pass `agent=` to `guard.node` and `guard.wrap`; for your own checks pass `agent=` to `check`). Sensors read it as `event.agent`, so one policy can tell several agents apart. It is not sent to the server: a norm sees only the facts your sensors derive from it. Several agents given the same `conversation` share one Dome session.
 
-ADK wraps a tool's non-dict return as `{"result": value}`; pass `unwrap_result=True` so sensors read the bare value. Call `await handler.end()` (Strands) or `await plugin.end(session_id)` (ADK) when the conversation is over.
+ADK wraps a tool's non-dict return as `{"result": value}`; pass `unwrap_result=True` so sensors read the bare value. Call `await handler.end()` (Strands) or `await plugin.end(session_id, app_name=..., user_id=...)` (ADK) when the conversation is over.
 
 ## Errors
 
 `ServerUnavailable` (after retries), `ApiError` (`.code`, `.status`; e.g. `session_ended`),
-`MissingSensors` (the policy reads APs you have no sensor for; `.aps` lists them), `DomeBlocked`,
+`MissingSensors` (the policy reads APs you have no sensor for; `.aps` lists them), `SensorMismatch` (a sensor is not the
+one the policy pins; `.aps` lists them), `DomeBlocked`,
 `DomeSteered`.
 
 ## Not here yet
 
 Other framework glue (ADK, Strands, MCP); caller auth (the server does not check callers yet); server-side
-`match` sensors (a policy that uses one is refused at session start); a sensor-identity hash.
+`match` sensors (a policy that uses one is refused at session start); Console as the source of an agent's policy.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
@@ -128,7 +129,7 @@ async def test_each_adk_session_gets_its_own_dome_session_and_can_be_ended() -> 
     adk, _, plugin = run(srv, [say("one"), say("two")])
     await adk.ask("a", session_id="adk-1")
     await adk.ask("b", session_id="adk-2")
-    assert {session.rsplit("%2F", 1)[-1] for session, _, _ in srv.events()} == {"adk-1", "adk-2"}
+    assert {session.rsplit("-", 1)[0] for session, _, _ in srv.events()} == {"adk-1", "adk-2"}
     assert (await plugin.end("adk-1", app_name="frv_test", user_id="u")) is not None and await plugin.end("adk-1", app_name="frv_test", user_id="u") is None
 
 
@@ -223,3 +224,11 @@ async def test_ids_containing_a_slash_cannot_share_a_dome_session() -> None:
     await adk.ask("a", user_id="ann/team", session_id="chat")
     await adk.ask("b", user_id="ann", session_id="team/chat")
     assert len({session for session, _, _ in srv.events()}) == 2
+
+
+@pytest.mark.asyncio
+async def test_session_ids_sent_to_the_server_use_only_characters_it_accepts() -> None:
+    srv = RuleServer({})
+    adk, _, _ = run(srv, [say("one")])
+    await adk.ask("a", user_id="ann@example.com/team", session_id="chat 1/ü")
+    assert all(re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", session) for session, _, _ in srv.events())

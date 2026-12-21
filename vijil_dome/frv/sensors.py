@@ -5,19 +5,23 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import inspect
+import itertools
 import json
 import logging
 import re
+import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from vijil_dome.frv.fingerprint import fingerprint_or_none
 from vijil_dome.frv.models import EVENT_KINDS, Event
 
 logger = logging.getLogger(__name__)
 
 FAILED = "failed"
+_LOADED = itertools.count()
 _AP_NAME = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
@@ -27,6 +31,7 @@ class Sensor:
     on: frozenset[str]
     fn: Callable[..., Any]
     takes_history: bool
+    declared_fingerprint: str | None = None
 
 
 def _takes_history(fn: Callable[..., Any]) -> bool:
@@ -41,20 +46,25 @@ def _takes_history(fn: Callable[..., Any]) -> bool:
 class SensorRegistry:
     """The sensors of one agent, by AP name. ``history`` is how many earlier events a sensor may read."""
 
-    def __init__(self, history: int = 200) -> None:
+    def __init__(self, history: int = 200, *, packages: Iterable[str] = ()) -> None:
         self._sensors: dict[str, Sensor] = {}
+        self._fingerprints: dict[str, str | None] = {}
         self.history = history
+        self.packages = tuple(packages)
 
-    def sensor(self, ap: str, *, on: str | Iterable[str] = EVENT_KINDS) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Decorator: register ``fn`` as the sensor for ``ap``, run on events of kind(s) ``on``."""
+    def sensor(
+        self, ap: str, *, on: str | Iterable[str] = EVENT_KINDS, fingerprint: str | None = None
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Decorator: register ``fn`` as the sensor for ``ap``, run on events of kind(s) ``on``.
+        ``fingerprint`` declares the sensor's identity when its source cannot or should not be hashed."""
 
         def register(fn: Callable[..., Any]) -> Callable[..., Any]:
-            self.add(ap, fn, on=on)
+            self.add(ap, fn, on=on, fingerprint=fingerprint)
             return fn
 
         return register
 
-    def add(self, ap: str, fn: Callable[..., Any], *, on: str | Iterable[str] = EVENT_KINDS) -> None:
+    def add(self, ap: str, fn: Callable[..., Any], *, on: str | Iterable[str] = EVENT_KINDS, fingerprint: str | None = None) -> None:
         kinds = frozenset([on] if isinstance(on, str) else on)
         if not kinds or not kinds <= set(EVENT_KINDS):
             raise ValueError(f"on must be some of {EVENT_KINDS}, got {sorted(kinds)}")
@@ -62,7 +72,7 @@ class SensorRegistry:
             raise ValueError(f"{ap!r} is not a valid AP name")
         if ap in self._sensors:
             raise ValueError(f"a sensor for AP {ap!r} is already registered")
-        self._sensors[ap] = Sensor(ap, kinds, fn, _takes_history(fn))
+        self._sensors[ap] = Sensor(ap, kinds, fn, _takes_history(fn), fingerprint)
 
     def __contains__(self, ap: str) -> bool:
         return ap in self._sensors
@@ -73,6 +83,15 @@ class SensorRegistry:
     @property
     def names(self) -> list[str]:
         return sorted(self._sensors)
+
+    @property
+    def fingerprints(self) -> dict[str, str]:
+        """The fingerprint of each sensor that has one, by AP name. Computed the first time they are asked for, after the
+        sensors' modules have finished loading, so helpers defined below a sensor are included."""
+        for ap, s in self._sensors.items():
+            if ap not in self._fingerprints:
+                self._fingerprints[ap] = s.declared_fingerprint or fingerprint_or_none(s.fn, packages=self.packages)
+        return {ap: fp for ap, fp in sorted(self._fingerprints.items()) if fp}
 
     def _select(self, event: Event, only: Iterable[str] | None) -> list[Sensor]:
         if only is None:
@@ -138,10 +157,11 @@ def load_sensors(sensors_dir: str | Path, policy: str | Path | None = None, *, r
         if targets and ap not in targets:
             logger.info("skipping %s: the policy has no AP of that name", path.name)
             continue
-        spec = importlib.util.spec_from_file_location(f"_dome_sensor_{ap}", path)
+        spec = importlib.util.spec_from_file_location(f"_dome_sensor_{ap}_{next(_LOADED)}", path)
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot load sensor file {path}")
         module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         fn = getattr(module, ap, None)
         if not callable(fn):

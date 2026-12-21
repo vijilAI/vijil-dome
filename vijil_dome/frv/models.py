@@ -153,6 +153,25 @@ def _norms(raw: dict) -> tuple[NormVerdict, ...]:
 
 
 @dataclass(frozen=True)
+class Handshake:
+    """What the server checked when the session started: the APs the policies read, those whose sensor
+    fingerprint matched, and the APs the client listed that no policy reads (often a misspelling)."""
+
+    required: tuple[str, ...] = ()
+    verified: tuple[str, ...] = ()
+    unused: tuple[str, ...] = ()
+
+    @classmethod
+    def from_wire(cls, body: dict[str, Any]) -> Handshake:
+        return cls(*(tuple(body.get(key) or ()) for key in ("aps_required", "verified_aps", "unused_aps")))
+
+    @property
+    def unchecked(self) -> tuple[str, ...]:
+        """Required APs whose sensor the policy does not pin to a fingerprint."""
+        return tuple(ap for ap in self.required if ap not in self.verified)
+
+
+@dataclass(frozen=True)
 class Ended:
     """A session's final verdicts. ``violations`` are the norms that ended violated."""
 
