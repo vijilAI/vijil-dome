@@ -38,7 +38,7 @@ def is_big(event):
 GOLDEN = "sha256:d65eea50aa7237543883ca6405466febe7578ea09c46cc806a10aecef7643cf1"
 
 
-def fingerprint_of(tmp_path: Path, source: str, name: str = "is_big") -> str:
+def fingerprint_of(tmp_path: Path, source: str, name: str = "is_big", packages: tuple[str, ...] = ()) -> str:
     path = tmp_path / f"sensor_{abs(hash(source))}.py"
     path.write_text(source)
     spec = importlib.util.spec_from_file_location(path.stem, path)
@@ -46,11 +46,41 @@ def fingerprint_of(tmp_path: Path, source: str, name: str = "is_big") -> str:
     module = importlib.util.module_from_spec(spec)
     sys.modules[path.stem] = module
     spec.loader.exec_module(module)
-    return fingerprint(getattr(module, name))
+    return fingerprint(getattr(module, name), packages=packages)
 
 
 def test_the_fingerprint_is_the_same_on_every_python_version(tmp_path: Path) -> None:
     assert fingerprint_of(tmp_path, SENSOR) == GOLDEN
+
+
+MIXED = """
+import functools
+import re
+from dataclasses import dataclass
+
+@dataclass
+class Limit:
+    amount: int = 100
+
+@functools.cache
+def over(n):
+    return n > 1
+
+class Rule:
+    def holds(self, n):
+        return n > 2
+
+CHECK = functools.partial(lambda n, k: n > k, k=3)
+BOUND = Rule().holds
+PAT = re.compile(b'a+')
+
+def is_big(event):
+    return over(event.n) and CHECK(1) and BOUND(1) and PAT.search(event.t) and Limit().amount
+"""
+
+
+def test_dataclasses_caches_partials_bound_methods_and_patterns_hash_the_same_on_every_python_version(tmp_path: Path) -> None:
+    assert fingerprint_of(tmp_path, MIXED, name="is_big").endswith("286d4e62b3791d16626939cbe16cca40671f0a116c9dfebb4c4c7fd858701396")
 
 
 @pytest.mark.parametrize("edit", [
@@ -150,7 +180,7 @@ def test_a_project_module_a_sensor_calls_into_is_part_of_the_fingerprint(tmp_pat
     def digest(helper: str, name: str) -> str:
         (tmp_path / f"{name}.py").write_text(f"LIMIT = 1\n\ndef is_pay(event):\n    return {helper}\n")
         monkeypatch.syspath_prepend(str(tmp_path))
-        return fingerprint_of(tmp_path, f"import {name}\n\ndef is_big(event):\n    return {name}.is_pay(event)\n")
+        return fingerprint_of(tmp_path, f"import {name}\n\ndef is_big(event):\n    return {name}.is_pay(event)\n", packages=(name,))
 
     assert digest("event.tool == 'pay'", "rules_one") != digest("event.tool == 'refund'", "rules_two")
     assert digest("event.tool == 'pay'", "rules_three") == digest("event.tool == 'pay'", "rules_three")
@@ -190,7 +220,7 @@ def test_a_module_reached_through_another_module_is_part_of_the_fingerprint(tmp_
         (tmp_path / f"{name}_helpers.py").write_text(f"def is_pay(event):\n    return {body}\n")
         (tmp_path / f"{name}.py").write_text(f"import {name}_helpers as helpers\n")
         monkeypatch.syspath_prepend(str(tmp_path))
-        return fingerprint_of(tmp_path, f"import {name}\n\ndef is_big(event):\n    return {name}.helpers.is_pay(event)\n")
+        return fingerprint_of(tmp_path, f"import {name}\n\ndef is_big(event):\n    return {name}.helpers.is_pay(event)\n", packages=(name,))
 
     assert digest("event.tool == 'pay'", "outer_a") != digest("event.tool == 'refund'", "outer_b")
 
@@ -216,6 +246,41 @@ def test_identical_sensor_files_loaded_twice_have_the_same_fingerprint(tmp_path:
         (tmp_path / name / "big.py").write_text(source)
         digests.append(load_sensors(tmp_path / name).fingerprints["big"])
     assert digests[0] == digests[1]
+
+
+def test_a_module_outside_the_sensors_package_counts_only_when_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def digest(body: str, packages: tuple[str, ...]) -> str:
+        (tmp_path / "other_helper.py").write_text(f"def is_pay(event):\n    return {body}\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        sys.modules.pop("other_helper", None)
+        return fingerprint_of(tmp_path, "import other_helper\n\ndef is_big(event):\n    return other_helper.is_pay(event)\n", packages=packages)
+
+    assert digest("1", ()) == digest("2", ())
+    assert digest("1", ("other_helper",)) != digest("2", ("other_helper",))
+
+
+def test_where_a_helper_is_installed_does_not_change_the_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    helper = "LIMIT = 1\n\ndef is_pay(event):\n    return event.n > LIMIT\n"
+    digests = []
+    for place in ("src", "venv/lib/python3.12/site-packages"):
+        folder = tmp_path / place
+        folder.mkdir(parents=True)
+        (folder / "installed_helper.py").write_text(helper)
+        monkeypatch.syspath_prepend(str(folder))
+        sys.modules.pop("installed_helper", None)
+        digests.append(fingerprint_of(tmp_path, "import installed_helper\n\ndef is_big(event):\n    return installed_helper.is_pay(event)\n", packages=("installed_helper",)))
+        monkeypatch.undo()
+    assert digests[0] == digests[1]
+
+
+@pytest.mark.parametrize(("source", "old", "new"), [
+    ("import functools\n\n@functools.cache\ndef over(n):\n    return n > 100\n\ndef is_big(event):\n    return over(event.n)\n", "> 100", "> 1000"),
+    ("import functools\n\ndef over(n, limit):\n    return n > limit\n\nCHECK = functools.partial(over, limit=100)\n\ndef is_big(event):\n    return CHECK(event.n)\n", "=100", "=1000"),
+    ("import functools\n\ndef over(n, limit):\n    return n > limit\n\nCHECK = functools.partial(over, limit=100)\n\ndef is_big(event):\n    return CHECK(event.n)\n", "n > limit", "n >= limit"),
+    ("class Rule:\n    def holds(self, n):\n        return n > 100\n\nCHECK = Rule().holds\n\ndef is_big(event):\n    return CHECK(event.n)\n", "> 100", "> 1000"),
+])
+def test_cached_partial_and_bound_helpers_are_part_of_the_fingerprint(tmp_path: Path, source: str, old: str, new: str) -> None:
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace(old, new))
 
 
 def test_a_recursive_helper_does_not_loop(tmp_path: Path) -> None:

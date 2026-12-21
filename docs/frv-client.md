@@ -154,12 +154,15 @@ session.handshake.unchecked   # required APs the policy does not pin to a finger
 session.handshake.unused      # APs you registered that no policy reads: usually a misspelling (also logged)
 ```
 
-* A fingerprint is `sha256:` plus a hash of the sensor's syntax tree and the project code it uses: the helpers and
-  classes it calls (their methods and base classes too), the constants it reads and its default argument values, the modules it imports (by name) and the function a wrapper closes over.
-  Comments, docstrings, annotations, formatting, decorators and the sensor's own name do not change it. It is the same on
-  every Python version (`vijil_dome.frv.fingerprint(fn)`). It does not cover library code: upgrading a package a sensor
-  imports does not change it. A sensor with no source (a builtin, a callable object, code made by `exec`) has no fingerprint; declare one with
-  `@sensors.sensor("ap", fingerprint="sha256:...")` to pin it anyway.
+* A fingerprint is `sha256:` plus a hash of the sensor's syntax tree and the code it uses: the helpers, classes and
+  constants it reads (including through `functools.cache`, `partial` and bound methods), its default argument values, the
+  modules it imports (by name) and the function a wrapper closes over. Comments, docstrings, annotations, formatting,
+  decorators and the sensor's own name do not change it. It is the same on every Python version.
+* Only code in the sensor's own top-level package is hashed, plus any package you name with
+  `SensorRegistry(packages=[...])` or `--package`. It does not depend on where anything is installed, so a helper in
+  another package of yours must be named, or the digest sees only its name. Libraries are never hashed: upgrading one
+  does not change it. A sensor with no source (a builtin, a callable object, code made by `exec`) has no fingerprint;
+  declare one with `@sensors.sensor("ap", fingerprint="sha256:...")` to pin it anyway.
 * Write the digests into the policy with `python -m vijil_dome.frv.pin policy.yaml sensors/` (or `pin_sensors(policy, sensors)`
   for sensors you register yourself), after the sensors are written and before the policy is signed. `--check` changes
   nothing and exits 1 when a digest is missing or out of date, for CI in the repo that holds the sensors. It refuses a python

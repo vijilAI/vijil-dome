@@ -46,10 +46,11 @@ def _takes_history(fn: Callable[..., Any]) -> bool:
 class SensorRegistry:
     """The sensors of one agent, by AP name. ``history`` is how many earlier events a sensor may read."""
 
-    def __init__(self, history: int = 200) -> None:
+    def __init__(self, history: int = 200, *, packages: Iterable[str] = ()) -> None:
         self._sensors: dict[str, Sensor] = {}
         self._fingerprints: dict[str, str | None] = {}
         self.history = history
+        self.packages = tuple(packages)
 
     def sensor(
         self, ap: str, *, on: str | Iterable[str] = EVENT_KINDS, fingerprint: str | None = None
@@ -89,7 +90,7 @@ class SensorRegistry:
         sensors' modules have finished loading, so helpers defined below a sensor are included."""
         for ap, s in self._sensors.items():
             if ap not in self._fingerprints:
-                self._fingerprints[ap] = s.declared_fingerprint or fingerprint_or_none(s.fn)
+                self._fingerprints[ap] = s.declared_fingerprint or fingerprint_or_none(s.fn, packages=self.packages)
         return {ap: fp for ap, fp in sorted(self._fingerprints.items()) if fp}
 
     def _select(self, event: Event, only: Iterable[str] | None) -> list[Sensor]:

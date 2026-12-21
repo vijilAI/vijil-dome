@@ -1,32 +1,24 @@
-"""Sensor fingerprints: the digest a policy pins a sensor to, computed the same way on the policy side and the client.
-
-The digest covers the sensor's syntax tree and the project code it uses: the helpers and classes it calls, the
-constants it reads, and the function a wrapper closes over. Comments, docstrings, annotations, formatting and the
-sensor's own name do not change it. It is built from node names and values written out here, not from ``ast.dump``,
-so the same source gives the same digest on every Python version.
-"""
+"""Sensor fingerprints: the digest a policy pins a sensor to, computed the same way where it is written and where it runs."""
 
 from __future__ import annotations
 
 import ast
 import builtins
 import hashlib
-import inspect
 import functools
+import inspect
 import json
 import linecache
 import re
 import sys
-import sysconfig
 import textwrap
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 MAX_DEPTH = 8
 _NOT_A_BUILTIN = object()
 _SKIPPED_FIELDS = frozenset({"type_comment", "type_params", "returns", "annotation", "kind"})
-_LIBRARY_PATHS = tuple(path for key in ("stdlib", "platstdlib", "purelib", "platlib") if (path := sysconfig.get_paths().get(key)))
 
 
 def _drop_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
@@ -100,101 +92,114 @@ def _names_used(code: types.CodeType) -> set[str]:
     return names
 
 
-def _source_file(obj: Any) -> str:
-    try:
-        return inspect.getsourcefile(obj) or ""
-    except OSError:
-        return ""
-    except TypeError:
-        if isinstance(obj, type) and obj.__module__ not in sys.modules:
-            return next((m.__code__.co_filename for m in _methods(obj)), "")
-        return ""
-
-
-def _is_project_code(obj: Any) -> bool:
-    path = _source_file(obj)
-    return bool(path) and not path.startswith(_LIBRARY_PATHS)
-
-
-def _methods(cls: type) -> list[types.FunctionType]:
-    """The functions a class body defines, through staticmethod, classmethod and property; not ones a decorator generated or the interpreter supplied (dataclass methods, 3.14 annotation functions)."""
-    found: list[types.FunctionType] = []
-    for member in vars(cls).values():
-        for candidate in (member, getattr(member, "__func__", None), getattr(member, "fget", None), getattr(member, "fset", None), getattr(member, "fdel", None)):
-            if isinstance(candidate, types.FunctionType) and candidate.__name__ != "__annotate__" and not candidate.__code__.co_filename.startswith("<") and _is_project_code(candidate):
-                found.append(candidate)
-    return found
-
-
 _PRIMITIVES = (str, bytes, int, float, bool, complex, type(None))
 
 
-def _dependency(value: Any, seen: set[Any], depth: int, used: frozenset[str] = frozenset()) -> Any:
-    """What a name a sensor uses stands for: project code is traversed, a value is written out, a library object is named."""
-    if depth > MAX_DEPTH:
-        return ["cycle", type(value).__qualname__]
-    inner = depth + 1
-    if isinstance(value, _PRIMITIVES):
-        return ["value", type(value).__name__, repr(value)]
-    if isinstance(value, types.FunctionType) and _is_project_code(value):
-        return _function(value, seen, inner)
-    if isinstance(value, type) and _is_project_code(value):
-        return _class(value, seen, inner)
-    if isinstance(value, types.ModuleType):
-        if not _is_project_code(value):
-            return ["module", value.__name__]
-        return ["module", value.__name__, {n: _dependency(getattr(value, n), seen, inner, used) for n in sorted(used) if hasattr(value, n)}]
-    if isinstance(value, re.Pattern):
-        return ["pattern", repr(value.pattern), value.flags]
-    if isinstance(value, (list, tuple)):
-        return [type(value).__name__, [_dependency(item, seen, inner) for item in value]]
-    if isinstance(value, (set, frozenset)):
-        return [type(value).__name__, sorted((_dependency(item, seen, inner) for item in value), key=repr)]
-    if isinstance(value, dict):
-        return ["dict", [[_dependency(k, seen, inner), _dependency(v, seen, inner)] for k, v in value.items()]]
-    kind = type(value)
-    if not isinstance(value, type) and _is_project_code(kind):
-        return ["instance", _class(kind, seen, inner), _dependency(dict(getattr(value, "__dict__", {})), seen, inner)]
-    module, qualname = getattr(value, "__module__", None), getattr(value, "__qualname__", None)
-    if module and qualname:
-        return ["ref", module, qualname]
-    return ["object", f"{kind.__module__}.{kind.__qualname__}"]
+def _top(name: str) -> str:
+    return name.split(".")[0]
 
 
-def _class(cls: type, seen: set[Any], depth: int) -> Any:
-    """A project class: its tree, what each method uses, and its project base classes."""
-    if cls in seen or depth > MAX_DEPTH:
-        return ["cycle", cls.__qualname__]
-    seen = seen | {cls}
-    bases = [_class(base, seen, depth + 1) for base in cls.__mro__[1:] if _is_project_code(base)]
-    return ["class", _tree(_parsed(inspect.getsource(cls))), [_function(m, seen, depth + 1) for m in _methods(cls)], bases]
+class _Walk:
+    """One fingerprint: project code is what lives in the sensor's own top-level package or one named in ``packages``,
+    so the digest does not depend on where anything is installed."""
+
+    def __init__(self, root: types.FunctionType, packages: Iterable[str]) -> None:
+        self.project = frozenset({_top(root.__module__), *packages}) - sys.stdlib_module_names
+
+    def is_project(self, obj: Any) -> bool:
+        """By the module a function's globals belong to, since a decorator can copy another function's ``__module__``."""
+        if isinstance(obj, types.FunctionType):
+            name = obj.__globals__.get("__name__") or obj.__module__
+        else:
+            name = getattr(obj, "__name__" if isinstance(obj, types.ModuleType) else "__module__", None)
+        return _top(name or "") in self.project
+
+    def dependency(self, value: Any, seen: set[Any], depth: int, used: frozenset[str] = frozenset()) -> Any:
+        """What a name a sensor uses stands for: project code is traversed, a value is written out, a library object is named."""
+        if depth > MAX_DEPTH:
+            return ["cycle", type(value).__qualname__]
+        inner = depth + 1
+        if isinstance(value, _PRIMITIVES):
+            return ["value", type(value).__name__, repr(value)]
+        if isinstance(value, types.FunctionType) and self.is_project(value) and _has_source(value):
+            return self.function(value, seen, inner)
+        if isinstance(value, type) and self.is_project(value):
+            return self.klass(value, seen, inner)
+        if isinstance(value, types.ModuleType):
+            if not self.is_project(value):
+                return ["module", value.__name__]
+            return ["module", value.__name__, {n: self.dependency(getattr(value, n), seen, inner, used) for n in sorted(used) if hasattr(value, n)}]
+        if isinstance(value, types.MethodType):
+            return ["method", self.dependency(value.__func__, seen, inner), self.dependency(value.__self__, seen, inner)]
+        if isinstance(value, functools.partial):
+            keywords = {k: self.dependency(v, seen, inner) for k, v in sorted(value.keywords.items())}
+            return ["partial", self.dependency(value.func, seen, inner), [self.dependency(a, seen, inner) for a in value.args], keywords]
+        if not isinstance(value, (type, types.FunctionType)) and callable(getattr(value, "__wrapped__", None)):
+            return ["wrapped", self.dependency(value.__wrapped__, seen, inner)]
+        if isinstance(value, re.Pattern):
+            return ["pattern", repr(value.pattern), value.flags]
+        if isinstance(value, (list, tuple)):
+            return [type(value).__name__, [self.dependency(item, seen, inner) for item in value]]
+        if isinstance(value, (set, frozenset)):
+            return [type(value).__name__, sorted((self.dependency(item, seen, inner) for item in value), key=repr)]
+        if isinstance(value, dict):
+            return ["dict", [[self.dependency(k, seen, inner), self.dependency(v, seen, inner)] for k, v in value.items()]]
+        kind = type(value)
+        if not isinstance(value, type) and self.is_project(kind):
+            return ["instance", self.klass(kind, seen, inner), self.dependency(dict(getattr(value, "__dict__", {})), seen, inner)]
+        module, qualname = getattr(value, "__module__", None), getattr(value, "__qualname__", None)
+        if module and qualname:
+            return ["ref", module, qualname]
+        return ["object", f"{kind.__module__}.{kind.__qualname__}"]
+
+    def klass(self, cls: type, seen: set[Any], depth: int) -> Any:
+        """A project class: its tree, what each method uses, and its project base classes."""
+        if cls in seen or depth > MAX_DEPTH:
+            return ["cycle", cls.__qualname__]
+        seen = seen | {cls}
+        bases = [self.klass(base, seen, depth + 1) for base in cls.__mro__[1:] if self.is_project(base)]
+        return ["class", _tree(_parsed(inspect.getsource(cls))), [self.function(m, seen, depth + 1) for m in self.methods(cls)], bases]
+
+    def methods(self, cls: type) -> list[types.FunctionType]:
+        """The project functions the class body defines, through staticmethod, classmethod and property."""
+        found: list[types.FunctionType] = []
+        for member in vars(cls).values():
+            for candidate in (member, getattr(member, "__func__", None), getattr(member, "fget", None), getattr(member, "fset", None), getattr(member, "fdel", None)):
+                if isinstance(candidate, types.FunctionType) and self.is_project(candidate) and _has_source(candidate):
+                    found.append(candidate)
+        return found
+
+    def function(self, fn: types.FunctionType, seen: set[Any], depth: int) -> Any:
+        if fn.__code__ in seen or depth > MAX_DEPTH:
+            return ["cycle", fn.__qualname__]
+        seen = seen | {fn.__code__}
+        closure = {name: cell.cell_contents for name, cell in zip(fn.__code__.co_freevars, fn.__closure__ or (), strict=True)}
+        scope = {**vars(builtins), **fn.__globals__, **closure}
+        used = frozenset(_names_used(fn.__code__))
+        names = sorted(n for n in used | set(closure) if n in scope and scope[n] is not vars(builtins).get(n, _NOT_A_BUILTIN))
+        deps = {name: self.dependency(scope[name], seen, depth, used) for name in names}
+        defaults = [self.dependency(v, seen, depth) for v in fn.__defaults__ or ()]
+        kw_defaults = {k: self.dependency(v, seen, depth) for k, v in sorted((fn.__kwdefaults__ or {}).items())}
+        return ["function", _own_tree(fn.__code__), deps, defaults, kw_defaults]
 
 
-def _function(fn: types.FunctionType, seen: set[Any], depth: int) -> Any:
-    if fn.__code__ in seen or depth > MAX_DEPTH:
-        return ["cycle", fn.__qualname__]
-    seen = seen | {fn.__code__}
-    closure = {name: cell.cell_contents for name, cell in zip(fn.__code__.co_freevars, fn.__closure__ or (), strict=True)}
-    scope = {**vars(builtins), **fn.__globals__, **closure}
-    used = frozenset(_names_used(fn.__code__))
-    names = sorted(n for n in used | set(closure) if n in scope and scope[n] is not vars(builtins).get(n, _NOT_A_BUILTIN))
-    deps = {name: _dependency(scope[name], seen, depth, used) for name in names}
-    defaults = [_dependency(v, seen, depth) for v in fn.__defaults__ or ()]
-    kw_defaults = {k: _dependency(v, seen, depth) for k, v in sorted((fn.__kwdefaults__ or {}).items())}
-    return ["function", _own_tree(fn.__code__), deps, defaults, kw_defaults]
+def _has_source(fn: types.FunctionType) -> bool:
+    """False for what a decorator generated (dataclass methods, ``<string>``) and for 3.14's ``__annotate__``."""
+    return fn.__name__ != "__annotate__" and not fn.__code__.co_filename.startswith("<")
 
 
-def fingerprint(fn: Callable[..., Any]) -> str:
-    """``sha256:`` and the hex digest of a sensor defined with ``def`` or ``lambda``; ValueError for anything else."""
+def fingerprint(fn: Callable[..., Any], *, packages: Iterable[str] = ()) -> str:
+    """``sha256:`` and the hex digest of a sensor defined with ``def`` or ``lambda``; ValueError for anything else.
+    ``packages`` names top-level packages besides the sensor's own whose code is part of the fingerprint."""
     if not isinstance(fn, types.FunctionType):
         raise ValueError("fingerprinting needs a sensor defined with def or lambda")
-    canonical = json.dumps(_function(fn, set(), 0), sort_keys=True, separators=(",", ":"))
+    canonical = json.dumps(_Walk(fn, packages).function(fn, set(), 0), sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def fingerprint_or_none(fn: Callable[..., Any]) -> str | None:
+def fingerprint_or_none(fn: Callable[..., Any], *, packages: Iterable[str] = ()) -> str | None:
     """None for a sensor with no source to read (a builtin, a callable object, code from ``exec``)."""
     try:
-        return fingerprint(fn)
+        return fingerprint(fn, packages=packages)
     except (OSError, TypeError, ValueError, SyntaxError, IndexError):
         return None

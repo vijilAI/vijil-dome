@@ -1,10 +1,4 @@
-"""Pin a policy to its sensors: write each python AP's sensor fingerprint into the policy as ``sensor_digest``.
-
-Run it after the sensors are written and before the policy is signed, since the digest is part of what is signed::
-
-    python -m vijil_dome.frv.pin policy.yaml sensors/          # write the digests
-    python -m vijil_dome.frv.pin policy.yaml sensors/ --check  # exit 1 if the policy is out of date
-"""
+"""Pin a policy to its sensors: write each python AP's sensor fingerprint into the policy as ``sensor_digest``."""
 
 from __future__ import annotations
 
@@ -62,10 +56,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m vijil_dome.frv.pin", description=__doc__.split("\n")[0])
     parser.add_argument("policy", type=Path)
     parser.add_argument("sensors_dir", type=Path, help="a folder of <ap>.py sensor files")
+    parser.add_argument("--package", action="append", default=[], help="a top-level package, besides the sensors' own, whose code counts")
     parser.add_argument("--check", action="store_true", help="change nothing; exit 1 if any digest is missing or out of date")
     args = parser.parse_args(argv)
     try:
-        result = pin_sensors(args.policy, load_sensors(args.sensors_dir, args.policy), write=not args.check)
+        result = pin_sensors(args.policy, load_sensors(args.sensors_dir, args.policy, registry=SensorRegistry(packages=args.package)), write=not args.check)
     except PinError as exc:
         print(exc)
         return 2
