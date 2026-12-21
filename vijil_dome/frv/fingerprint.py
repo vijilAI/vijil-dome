@@ -15,6 +15,7 @@ import inspect
 import functools
 import json
 import linecache
+import sys
 import sysconfig
 import textwrap
 import types
@@ -97,12 +98,30 @@ def _names_used(code: types.CodeType) -> set[str]:
     return names
 
 
-def _is_project_code(obj: Any) -> bool:
+def _source_file(obj: Any) -> str:
     try:
-        path = inspect.getsourcefile(obj) or ""
-    except (TypeError, OSError):
-        return False
+        return inspect.getsourcefile(obj) or ""
+    except OSError:
+        return ""
+    except TypeError:
+        if isinstance(obj, type) and obj.__module__ not in sys.modules:
+            return next((m.__code__.co_filename for m in _methods(obj)), "")
+        return ""
+
+
+def _is_project_code(obj: Any) -> bool:
+    path = _source_file(obj)
     return bool(path) and not path.startswith(_LIBRARY_PATHS)
+
+
+def _methods(cls: type) -> list[types.FunctionType]:
+    """The functions a class body defines, through staticmethod, classmethod and property."""
+    found: list[types.FunctionType] = []
+    for member in vars(cls).values():
+        for candidate in (member, getattr(member, "__func__", None), getattr(member, "fget", None), getattr(member, "fset", None), getattr(member, "fdel", None)):
+            if isinstance(candidate, types.FunctionType):
+                found.append(candidate)
+    return found
 
 
 def _plain(value: Any) -> Any:
@@ -117,11 +136,11 @@ def _plain(value: Any) -> Any:
     raise TypeError(type(value).__name__)
 
 
-def _dependency(value: Any, seen: set[types.CodeType], depth: int) -> Any:
+def _dependency(value: Any, seen: set[Any], depth: int) -> Any:
     if isinstance(value, types.FunctionType) and _is_project_code(value):
         return _function(value, seen, depth + 1)
     if isinstance(value, type) and _is_project_code(value):
-        return ["class", _tree(_parsed(inspect.getsource(value)))]
+        return _class(value, seen, depth + 1)
     if isinstance(value, types.ModuleType):
         return ["module", value.__name__]
     try:
@@ -130,7 +149,16 @@ def _dependency(value: Any, seen: set[types.CodeType], depth: int) -> Any:
         return ["object", f"{getattr(type(value), '__module__', '')}.{type(value).__qualname__}"]
 
 
-def _function(fn: types.FunctionType, seen: set[types.CodeType], depth: int) -> Any:
+def _class(cls: type, seen: set[Any], depth: int) -> Any:
+    """A project class: its tree, what each method uses, and its project base classes."""
+    if cls in seen or depth > MAX_DEPTH:
+        return ["cycle", cls.__qualname__]
+    seen = seen | {cls}
+    bases = [_class(base, seen, depth + 1) for base in cls.__mro__[1:] if _is_project_code(base)]
+    return ["class", _tree(_parsed(inspect.getsource(cls))), [_function(m, seen, depth + 1) for m in _methods(cls)], bases]
+
+
+def _function(fn: types.FunctionType, seen: set[Any], depth: int) -> Any:
     if fn.__code__ in seen or depth > MAX_DEPTH:
         return ["cycle", fn.__qualname__]
     seen = seen | {fn.__code__}
@@ -138,7 +166,9 @@ def _function(fn: types.FunctionType, seen: set[types.CodeType], depth: int) -> 
     scope = {**vars(builtins), **fn.__globals__, **closure}
     names = sorted(n for n in _names_used(fn.__code__) | set(closure) if n in scope and n not in vars(builtins))
     deps = {name: _dependency(scope[name], seen, depth) for name in names}
-    return ["function", _own_tree(fn.__code__), deps]
+    defaults = [_dependency(v, seen, depth) for v in fn.__defaults__ or ()]
+    kw_defaults = {k: _dependency(v, seen, depth) for k, v in sorted((fn.__kwdefaults__ or {}).items())}
+    return ["function", _own_tree(fn.__code__), deps, defaults, kw_defaults]
 
 
 def fingerprint(fn: Callable[..., Any]) -> str:

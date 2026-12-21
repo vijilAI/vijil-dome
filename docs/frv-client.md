@@ -155,7 +155,7 @@ session.handshake.unused      # APs you registered that no policy reads: usually
 ```
 
 * A fingerprint is `sha256:` plus a hash of the sensor's syntax tree and the project code it uses: the helpers and
-  classes it calls, the constants it reads, the modules it imports (by name) and the function a wrapper closes over.
+  classes it calls (their methods and base classes too), the constants it reads and its default argument values, the modules it imports (by name) and the function a wrapper closes over.
   Comments, docstrings, annotations, formatting, decorators and the sensor's own name do not change it. It is the same on
   every Python version (`vijil_dome.frv.fingerprint(fn)`). It does not cover library code: upgrading a package a sensor
   imports does not change it. A sensor with no source (a builtin, a callable object, code made by `exec`) has no fingerprint; declare one with

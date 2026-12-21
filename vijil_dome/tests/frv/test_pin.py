@@ -66,3 +66,11 @@ def test_a_sensor_with_no_fingerprint_is_refused_unless_declared(tmp_path: Path)
     declared = SensorRegistry()
     declared.add("pay", eval("lambda e: True"), fingerprint="sha256:" + "ab" * 32)
     assert pin_sensors(policy, declared).digests == {"pay": "sha256:" + "ab" * 32}
+
+
+def test_classes_in_sensor_files_are_fingerprinted_by_the_cli(tmp_path: Path) -> None:
+    sensor = "class Rule:\n    def holds(self, event):\n        return event.tool == 'pay'\n\ndef pay(event):\n    return Rule().holds(event)\n"
+    policy, sensors = project(tmp_path, sensor=sensor)
+    main([str(policy), str(sensors)])
+    (sensors / "pay.py").write_text(sensor.replace("'pay'", "'refund'"))
+    assert main([str(policy), str(sensors), "--check"]) == 1

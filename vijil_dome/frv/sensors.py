@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import re
+import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +29,7 @@ class Sensor:
     on: frozenset[str]
     fn: Callable[..., Any]
     takes_history: bool
-    fingerprint: str | None = None
+    declared_fingerprint: str | None = None
 
 
 def _takes_history(fn: Callable[..., Any]) -> bool:
@@ -45,6 +46,7 @@ class SensorRegistry:
 
     def __init__(self, history: int = 200) -> None:
         self._sensors: dict[str, Sensor] = {}
+        self._fingerprints: dict[str, str | None] = {}
         self.history = history
 
     def sensor(
@@ -67,7 +69,7 @@ class SensorRegistry:
             raise ValueError(f"{ap!r} is not a valid AP name")
         if ap in self._sensors:
             raise ValueError(f"a sensor for AP {ap!r} is already registered")
-        self._sensors[ap] = Sensor(ap, kinds, fn, _takes_history(fn), fingerprint or fingerprint_or_none(fn))
+        self._sensors[ap] = Sensor(ap, kinds, fn, _takes_history(fn), fingerprint)
 
     def __contains__(self, ap: str) -> bool:
         return ap in self._sensors
@@ -81,8 +83,12 @@ class SensorRegistry:
 
     @property
     def fingerprints(self) -> dict[str, str]:
-        """The fingerprint of each sensor that has one, by AP name."""
-        return {ap: s.fingerprint for ap, s in sorted(self._sensors.items()) if s.fingerprint}
+        """The fingerprint of each sensor that has one, by AP name. Computed the first time they are asked for, after the
+        sensors' modules have finished loading, so helpers defined below a sensor are included."""
+        for ap, s in self._sensors.items():
+            if ap not in self._fingerprints:
+                self._fingerprints[ap] = s.declared_fingerprint or fingerprint_or_none(s.fn)
+        return {ap: fp for ap, fp in sorted(self._fingerprints.items()) if fp}
 
     def _select(self, event: Event, only: Iterable[str] | None) -> list[Sensor]:
         if only is None:
@@ -152,6 +158,7 @@ def load_sensors(sensors_dir: str | Path, policy: str | Path | None = None, *, r
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot load sensor file {path}")
         module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         fn = getattr(module, ap, None)
         if not callable(fn):

@@ -35,7 +35,7 @@ def is_big(event):
     return helper(event.amount) and re.match("a", "a") is not None
 """
 
-GOLDEN = "sha256:db88e5259ff6c545db50280b2e651538235934ec4a7e527182b688a84fdb69f0"
+GOLDEN = "sha256:d5d85799177361e943083a726648d9fd4ec08139d274221b2486bed50d625d5f"
 
 
 def fingerprint_of(tmp_path: Path, source: str, name: str = "is_big") -> str:
@@ -92,6 +92,53 @@ is_big = adapt(fact)
 """
     assert fingerprint_of(tmp_path, wrapped) != fingerprint_of(tmp_path, wrapped.replace('== "pay"', '== "refund"'))
     assert fingerprint_of(tmp_path, wrapped) != fingerprint_of(tmp_path, wrapped.replace('{"kind": event}', '{"kind": event.kind}'))
+
+
+CLASSY = """
+LIMIT = 100
+
+class Base:
+    def over(self, x):
+        return x > LIMIT
+
+class Rule(Base):
+    def holds(self, x):
+        return self.over(x)
+
+def is_big(event):
+    return Rule().holds(event.amount)
+"""
+
+
+@pytest.mark.parametrize("edit", [
+    lambda s: s.replace("LIMIT = 100", "LIMIT = 101"),
+    lambda s: s.replace("x > LIMIT", "x >= LIMIT"),
+])
+def test_what_a_class_and_its_base_use_is_part_of_the_fingerprint(tmp_path: Path, edit: Callable[[str], str]) -> None:
+    assert fingerprint_of(tmp_path, CLASSY) != fingerprint_of(tmp_path, edit(CLASSY))
+
+
+def test_a_default_bound_from_a_constant_is_part_of_the_fingerprint(tmp_path: Path) -> None:
+    defaulted = "LIMIT = 100\n\ndef is_big(event, limit=LIMIT):\n    return event.amount > limit\n"
+    assert fingerprint_of(tmp_path, defaulted) != fingerprint_of(tmp_path, defaulted.replace("= 100", "= 101"))
+
+
+def test_a_helper_defined_below_a_registered_sensor_is_part_of_the_fingerprint(tmp_path: Path) -> None:
+    def registered(helper_body: str) -> str:
+        module = tmp_path / "late.py"
+        module.write_text(
+            "from vijil_dome.frv import SensorRegistry\nsensors = SensorRegistry()\n\n"
+            "@sensors.sensor('big', on='tool_call')\ndef big(event):\n    return helper(event)\n\n"
+            f"def helper(event):\n    return {helper_body}\n"
+        )
+        spec = importlib.util.spec_from_file_location("late", module)
+        assert spec and spec.loader
+        loaded = importlib.util.module_from_spec(spec)
+        sys.modules["late"] = loaded
+        spec.loader.exec_module(loaded)
+        return loaded.sensors.fingerprints["big"]  # type: ignore[no-any-return]
+
+    assert registered("event.amount > 1") != registered("event.amount > 2")
 
 
 def test_a_recursive_helper_does_not_loop(tmp_path: Path) -> None:
