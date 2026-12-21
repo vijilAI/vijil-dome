@@ -146,7 +146,7 @@ class _Walk:
             return ["dict", [[self.dependency(k, seen, inner), self.dependency(v, seen, inner)] for k, v in value.items()]]
         kind = type(value)
         if not isinstance(value, type) and self.is_project(kind):
-            return ["instance", self.klass(kind, seen, inner), self.dependency(dict(getattr(value, "__dict__", {})), seen, inner)]
+            return ["instance", self.klass(kind, seen, inner), self.dependency(_state(value), seen, inner)]
         module, qualname = getattr(value, "__module__", None), getattr(value, "__qualname__", None)
         if module and qualname:
             return ["ref", module, qualname]
@@ -181,6 +181,17 @@ class _Walk:
         defaults = [self.dependency(v, seen, depth) for v in fn.__defaults__ or ()]
         kw_defaults = {k: self.dependency(v, seen, depth) for k, v in sorted((fn.__kwdefaults__ or {}).items())}
         return ["function", _own_tree(fn.__code__), deps, defaults, kw_defaults]
+
+
+def _state(instance: Any) -> dict[str, Any]:
+    """The attributes an instance holds: its ``__dict__`` and every initialized slot up its class hierarchy."""
+    state = dict(getattr(instance, "__dict__", {}))
+    for cls in type(instance).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        for name in [slots] if isinstance(slots, str) else slots:
+            if name not in ("__dict__", "__weakref__") and hasattr(instance, name):
+                state[name] = getattr(instance, name)
+    return state
 
 
 def _has_source(fn: types.FunctionType) -> bool:

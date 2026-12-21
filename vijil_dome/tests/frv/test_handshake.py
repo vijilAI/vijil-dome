@@ -283,6 +283,16 @@ def test_cached_partial_and_bound_helpers_are_part_of_the_fingerprint(tmp_path: 
     assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace(old, new))
 
 
+def test_slot_backed_instance_state_is_part_of_the_fingerprint(tmp_path: Path) -> None:
+    source = (
+        "class Base:\n    __slots__ = ('floor',)\n\n"
+        "class Rule(Base):\n    __slots__ = ('limit',)\n    def __init__(self, limit, floor):\n        self.limit = limit\n        self.floor = floor\n\n"
+        "RULE = Rule(100, 1)\n\ndef is_big(event):\n    return event.n > RULE.limit and event.n > RULE.floor\n"
+    )
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("Rule(100, 1)", "Rule(200, 1)"))
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace("Rule(100, 1)", "Rule(100, 2)"))
+
+
 def test_a_recursive_helper_does_not_loop(tmp_path: Path) -> None:
     recursive = "def helper(n):\n    return n if n < 1 else helper(n - 1)\n\ndef is_big(event):\n    return helper(event.n)\n"
     assert fingerprint_of(tmp_path, recursive).startswith("sha256:")
