@@ -12,8 +12,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any, Literal
 
-from vijil_dome.frv.errors import ApiError, MissingSensors, ServerUnavailable, SessionEnded
-from vijil_dome.frv.models import Ended, Event, Verdict
+from vijil_dome.frv.errors import ApiError, MissingSensors, SensorMismatch, ServerUnavailable, SessionEnded
+from vijil_dome.frv.models import Ended, Event, Handshake, Verdict
 from vijil_dome.frv.sensors import SensorRegistry
 from vijil_dome.frv.transport import AsyncTransport, Transport
 
@@ -45,6 +45,7 @@ class _Base:
         self.expired = False
         self._history: list[Event] = []
         self.ended: Ended | None = None
+        self.handshake: Handshake | None = None
         self._tokens: list[contextvars.Token] = []
 
     @property
@@ -99,7 +100,19 @@ class _Base:
     def _start_error(exc: ApiError) -> Exception:
         if exc.code == "missing_aps":
             return MissingSensors(exc.body.get("missing", []))
+        if exc.code == "sensor_mismatch":
+            return SensorMismatch(exc.body.get("mismatched", []))
         return exc
+
+    def _start_body(self) -> dict[str, Any]:
+        fingerprints = self._sensors.fingerprints
+        return {"aps": self._sensors.names, "fingerprints": fingerprints} if fingerprints else {"aps": self._sensors.names}
+
+    def _started_with(self, body: dict[str, Any]) -> int:
+        self.handshake = Handshake.from_wire(body)
+        if self.handshake.unused:
+            logger.warning("dome session %s: no policy reads AP(s) %s; check their names", self.session_id, ", ".join(self.handshake.unused))
+        return self._step_of(body)
 
     def _unavailable(self, exc: Exception, values: dict[str, Any]) -> Verdict:
         reason = f"Dome could not be reached ({exc})"
@@ -130,7 +143,7 @@ class Session(_Base):
         if not self._enabled:
             return self
         try:
-            self._step = self._step_of(self._t.request("POST", self._path, {"aps": self._sensors.names}))
+            self._step = self._started_with(self._t.request("POST", self._path, self._start_body()))
         except (ServerUnavailable, ApiError) as exc:
             if isinstance(exc, ApiError) and exc.status < 500 and exc.status != 429:
                 raise self._start_error(exc) from exc
@@ -224,7 +237,7 @@ class AsyncSession(_Base):
         if not self._enabled:
             return self
         try:
-            self._step = self._step_of(await self._t.request("POST", self._path, {"aps": self._sensors.names}))
+            self._step = self._started_with(await self._t.request("POST", self._path, self._start_body()))
         except (ServerUnavailable, ApiError) as exc:
             if isinstance(exc, ApiError) and exc.status < 500 and exc.status != 429:
                 raise self._start_error(exc) from exc

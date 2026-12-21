@@ -122,7 +122,7 @@ def test_a_session_starts_checks_and_ends() -> None:
         assert v.allowed and v.sensed == {"is_pay": True, "big": True}
         assert s.check(pay(1)).step == 1
     assert [c[:2] for c in srv.calls] == [("POST", SESSION), ("POST", SESSION + "/events"), ("POST", SESSION + "/events"), ("POST", SESSION + "/end")]
-    assert srv.calls[0][2] == {"aps": ["big", "is_pay"]}
+    assert srv.calls[0][2]["aps"] == ["big", "is_pay"] and set(srv.calls[0][2]["fingerprints"]) == {"big", "is_pay"}
     assert srv.calls[1][2] == {"step": 0, "kind": "tool_call", "name": "pay", "aps": {"is_pay": True, "big": True}}
     assert s.ended and [n.norm for n in s.ended.violations] == ["n"]
 

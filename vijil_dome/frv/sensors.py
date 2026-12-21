@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from vijil_dome.frv.fingerprint import fingerprint_or_none
 from vijil_dome.frv.models import EVENT_KINDS, Event
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ class Sensor:
     on: frozenset[str]
     fn: Callable[..., Any]
     takes_history: bool
+    fingerprint: str | None = None
 
 
 def _takes_history(fn: Callable[..., Any]) -> bool:
@@ -45,16 +47,19 @@ class SensorRegistry:
         self._sensors: dict[str, Sensor] = {}
         self.history = history
 
-    def sensor(self, ap: str, *, on: str | Iterable[str] = EVENT_KINDS) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Decorator: register ``fn`` as the sensor for ``ap``, run on events of kind(s) ``on``."""
+    def sensor(
+        self, ap: str, *, on: str | Iterable[str] = EVENT_KINDS, fingerprint: str | None = None
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Decorator: register ``fn`` as the sensor for ``ap``, run on events of kind(s) ``on``.
+        ``fingerprint`` declares the sensor's identity when its source cannot or should not be hashed."""
 
         def register(fn: Callable[..., Any]) -> Callable[..., Any]:
-            self.add(ap, fn, on=on)
+            self.add(ap, fn, on=on, fingerprint=fingerprint)
             return fn
 
         return register
 
-    def add(self, ap: str, fn: Callable[..., Any], *, on: str | Iterable[str] = EVENT_KINDS) -> None:
+    def add(self, ap: str, fn: Callable[..., Any], *, on: str | Iterable[str] = EVENT_KINDS, fingerprint: str | None = None) -> None:
         kinds = frozenset([on] if isinstance(on, str) else on)
         if not kinds or not kinds <= set(EVENT_KINDS):
             raise ValueError(f"on must be some of {EVENT_KINDS}, got {sorted(kinds)}")
@@ -62,7 +67,7 @@ class SensorRegistry:
             raise ValueError(f"{ap!r} is not a valid AP name")
         if ap in self._sensors:
             raise ValueError(f"a sensor for AP {ap!r} is already registered")
-        self._sensors[ap] = Sensor(ap, kinds, fn, _takes_history(fn))
+        self._sensors[ap] = Sensor(ap, kinds, fn, _takes_history(fn), fingerprint or fingerprint_or_none(fn))
 
     def __contains__(self, ap: str) -> bool:
         return ap in self._sensors
@@ -73,6 +78,11 @@ class SensorRegistry:
     @property
     def names(self) -> list[str]:
         return sorted(self._sensors)
+
+    @property
+    def fingerprints(self) -> dict[str, str]:
+        """The fingerprint of each sensor that has one, by AP name."""
+        return {ap: s.fingerprint for ap, s in sorted(self._sensors.items()) if s.fingerprint}
 
     def _select(self, event: Event, only: Iterable[str] | None) -> list[Sensor]:
         if only is None:
