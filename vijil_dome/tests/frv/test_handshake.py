@@ -35,7 +35,7 @@ def is_big(event):
     return helper(event.amount) and re.match("a", "a") is not None
 """
 
-GOLDEN = "sha256:d5d85799177361e943083a726648d9fd4ec08139d274221b2486bed50d625d5f"
+GOLDEN = "sha256:d65eea50aa7237543883ca6405466febe7578ea09c46cc806a10aecef7643cf1"
 
 
 def fingerprint_of(tmp_path: Path, source: str, name: str = "is_big") -> str:
@@ -183,6 +183,38 @@ def test_sensor_files_with_the_same_ap_name_in_two_folders_keep_their_own_finger
     one, two = (load_sensors(folders[n]).fingerprints for n in ("one", "two"))
     again = load_sensors(folders["one"]).fingerprints
     assert one["big"] != two["big"] and again == one
+
+
+def test_a_module_reached_through_another_module_is_part_of_the_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def digest(body: str, name: str) -> str:
+        (tmp_path / f"{name}_helpers.py").write_text(f"def is_pay(event):\n    return {body}\n")
+        (tmp_path / f"{name}.py").write_text(f"import {name}_helpers as helpers\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        return fingerprint_of(tmp_path, f"import {name}\n\ndef is_big(event):\n    return {name}.helpers.is_pay(event)\n")
+
+    assert digest("event.tool == 'pay'", "outer_a") != digest("event.tool == 'refund'", "outer_b")
+
+
+@pytest.mark.parametrize(("source", "old", "new"), [
+    ("class Rule:\n    def holds(self, e):\n        return e.n > 1\n\nRULE = Rule()\n\ndef is_big(event):\n    return RULE.holds(event)\n", "> 1", "> 2"),
+    ("class Rule:\n    def __init__(self):\n        self.limit = 1\n\nRULE = Rule()\n\ndef is_big(event):\n    return event.n > RULE.limit\n", "= 1", "= 2"),
+    ("import re\nPATTERN = re.compile('a+')\n\ndef is_big(event):\n    return PATTERN.search(event.text)\n", "a+", "b+"),
+    ("def one(e):\n    return e.n > 1\n\nTABLE = {'big': one}\n\ndef is_big(event):\n    return TABLE['big'](event)\n", "> 1", "> 2"),
+])
+def test_values_a_sensor_uses_are_part_of_the_fingerprint(tmp_path: Path, source: str, old: str, new: str) -> None:
+    assert fingerprint_of(tmp_path, source) != fingerprint_of(tmp_path, source.replace(old, new))
+
+
+def test_identical_sensor_files_loaded_twice_have_the_same_fingerprint(tmp_path: Path) -> None:
+    from vijil_dome.frv import load_sensors
+
+    source = "class Rule:\n    limit = 1\n\nRULE = Rule()\n\ndef big(event):\n    return event.n > RULE.limit\n"
+    digests = []
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "big.py").write_text(source)
+        digests.append(load_sensors(tmp_path / name).fingerprints["big"])
+    assert digests[0] == digests[1]
 
 
 def test_a_recursive_helper_does_not_loop(tmp_path: Path) -> None:

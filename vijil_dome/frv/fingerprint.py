@@ -15,6 +15,7 @@ import inspect
 import functools
 import json
 import linecache
+import re
 import sys
 import sysconfig
 import textwrap
@@ -125,36 +126,39 @@ def _methods(cls: type) -> list[types.FunctionType]:
     return found
 
 
-def _plain(value: Any) -> Any:
-    if isinstance(value, (str, bytes, int, float, bool, complex, type(None))):
-        return [type(value).__name__, repr(value)]
-    if isinstance(value, (list, tuple)):
-        return [type(value).__name__, [_plain(item) for item in value]]
-    if isinstance(value, (set, frozenset)):
-        return [type(value).__name__, sorted((_plain(item) for item in value), key=repr)]
-    if isinstance(value, dict):
-        return ["dict", [[_plain(k), _plain(v)] for k, v in value.items()]]
-    raise TypeError(type(value).__name__)
+_PRIMITIVES = (str, bytes, int, float, bool, complex, type(None))
 
 
 def _dependency(value: Any, seen: set[Any], depth: int, used: frozenset[str] = frozenset()) -> Any:
+    """What a name a sensor uses stands for: project code is traversed, a value is written out, a library object is named."""
+    if depth > MAX_DEPTH:
+        return ["cycle", type(value).__qualname__]
+    inner = depth + 1
+    if isinstance(value, _PRIMITIVES):
+        return ["value", type(value).__name__, repr(value)]
     if isinstance(value, types.FunctionType) and _is_project_code(value):
-        return _function(value, seen, depth + 1)
+        return _function(value, seen, inner)
     if isinstance(value, type) and _is_project_code(value):
-        return _class(value, seen, depth + 1)
+        return _class(value, seen, inner)
     if isinstance(value, types.ModuleType):
         if not _is_project_code(value):
             return ["module", value.__name__]
-        if depth > MAX_DEPTH:
-            return ["cycle", value.__name__]
-        return ["module", value.__name__, {n: _dependency(getattr(value, n), seen, depth + 1) for n in sorted(used) if hasattr(value, n)}]
-    try:
-        return ["value", _plain(value)]
-    except TypeError:
-        module, qualname = getattr(value, "__module__", None), getattr(value, "__qualname__", None)
-        if module and qualname:
-            return ["ref", module, qualname]
-        return ["object", f"{getattr(type(value), '__module__', '')}.{type(value).__qualname__}"]
+        return ["module", value.__name__, {n: _dependency(getattr(value, n), seen, inner, used) for n in sorted(used) if hasattr(value, n)}]
+    if isinstance(value, re.Pattern):
+        return ["pattern", value.pattern, value.flags]
+    if isinstance(value, (list, tuple)):
+        return [type(value).__name__, [_dependency(item, seen, inner) for item in value]]
+    if isinstance(value, (set, frozenset)):
+        return [type(value).__name__, sorted((_dependency(item, seen, inner) for item in value), key=repr)]
+    if isinstance(value, dict):
+        return ["dict", [[_dependency(k, seen, inner), _dependency(v, seen, inner)] for k, v in value.items()]]
+    kind = type(value)
+    if not isinstance(value, type) and _is_project_code(kind):
+        return ["instance", _class(kind, seen, inner), _dependency(dict(getattr(value, "__dict__", {})), seen, inner)]
+    module, qualname = getattr(value, "__module__", None), getattr(value, "__qualname__", None)
+    if module and qualname:
+        return ["ref", module, qualname]
+    return ["object", f"{kind.__module__}.{kind.__qualname__}"]
 
 
 def _class(cls: type, seen: set[Any], depth: int) -> Any:
