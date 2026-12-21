@@ -32,12 +32,15 @@ the config's own ``id`` (set by Console on every write) -- cheaper than a
 full diff, same idea as ``config_has_changed``'s S3 fast path.
 """
 
+import contextlib
 import hashlib
 import json
 import logging
+import os
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
 
@@ -59,8 +62,6 @@ def _get_config_cache_dir(cache_dir: Optional[str], cache_key: str) -> Path:
     if cache_dir:
         base = Path(cache_dir)
     else:
-        import os
-
         cache_home = os.getenv("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
         base = Path(cache_home) / "vijil-dome" / "configs"
     key_hash = hashlib.sha256(cache_key.encode()).hexdigest()[:16]
@@ -94,10 +95,70 @@ def exchange_api_key_for_token(
     except httpx.HTTPError as e:
         raise ValueError(f"Failed to exchange API key for a Console token: {e}") from e
 
-    body = response.json()
-    access_token = body["access_token"]
-    expires_in = body.get("expires_in", 0)
-    return access_token, time.time() + expires_in
+    try:
+        body = response.json()
+        return body["access_token"], time.time() + (body.get("expires_in") or 0)
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"Console returned a malformed token response: {e!r}") from e
+
+
+def _fetch_with_token(
+    fetch: Callable[[str], Dict[str, Any]],
+    base_url: str,
+    client_id: str,
+    client_secret: str,
+    access_token: Optional[str],
+    token_expires_at: Optional[float],
+) -> Tuple[Dict[str, Any], str, float]:
+    """Call ``fetch(token)``, exchanging a new token when near expiry and retrying once on 401."""
+    if (
+        access_token is None
+        or token_expires_at is None
+        or token_expires_at - time.time() < _TOKEN_REFRESH_MARGIN_SECONDS
+    ):
+        access_token, token_expires_at = exchange_api_key_for_token(base_url, client_id, client_secret)
+    try:
+        return fetch(access_token), access_token, token_expires_at
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code != 401:
+            raise
+    # A cached token can be revoked before it expires.
+    access_token, token_expires_at = exchange_api_key_for_token(base_url, client_id, client_secret)
+    return fetch(access_token), access_token, token_expires_at
+
+
+def _read_cache(path: Path, ttl_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """The cached config at *path*, or None if missing, unreadable or older than *ttl_seconds*."""
+    try:
+        age = time.time() - path.stat().st_mtime
+        if ttl_seconds is not None and not 0 <= age < ttl_seconds:
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            config = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        logger.warning("Ignoring unreadable cache file %s: %s", path, e)
+        return None
+    if not isinstance(config, dict):
+        logger.warning("Ignoring cache file %s: not a JSON object", path)
+        return None
+    if ttl_seconds is not None:
+        logger.info("Using cached config (age: %.0fs < TTL: %ds)", age, ttl_seconds)
+    return config
+
+
+def _write_json(path: Path, data: Dict[str, Any]) -> None:
+    # Atomic, so a crash never leaves a truncated cache that reads as "no cache".
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _fetch_active_config(
@@ -180,44 +241,23 @@ def load_dome_config_from_api(
     config_json_path = cache_path / "config.json"
     metadata_json_path = cache_path / "metadata.json"
 
-    if config_json_path.exists():
-        cache_age = time.time() - config_json_path.stat().st_mtime
-        if cache_age < cache_ttl_seconds:
-            logger.info(
-                "Using cached config (age: %.0fs < TTL: %ds)", cache_age, cache_ttl_seconds
-            )
-            try:
-                with open(config_json_path, "r", encoding="utf-8") as f:
-                    return (
-                        json.load(f),
-                        access_token or "",
-                        token_expires_at or 0.0,
-                    )
-            except (json.JSONDecodeError, ValueError) as e:
-                logger.warning("Corrupt cache file %s, will re-fetch: %s", config_json_path, e)
-
-    if access_token is None or token_expires_at is None or (
-        token_expires_at - time.time() < _TOKEN_REFRESH_MARGIN_SECONDS
-    ):
-        access_token, token_expires_at = exchange_api_key_for_token(
-            base_url, client_id, client_secret
-        )
+    cached = _read_cache(config_json_path, cache_ttl_seconds)
+    if cached is not None:
+        return cached, access_token or "", token_expires_at or 0.0
 
     try:
-        config_dict = _fetch_active_config(base_url, agent_id, team_id, access_token)
+        config_dict, access_token, token_expires_at = _fetch_with_token(
+            lambda jwt: _fetch_active_config(base_url, agent_id, team_id, jwt),
+            base_url,
+            client_id,
+            client_secret,
+            access_token,
+            token_expires_at,
+        )
     except httpx.HTTPStatusError as e:
-        if e.response.status_code == 401:
-            # Token rejected outright (e.g. revoked key mid-flight) -- one retry
-            # with a freshly exchanged token before giving up.
-            access_token, token_expires_at = exchange_api_key_for_token(
-                base_url, client_id, client_secret
-            )
-            config_dict = _fetch_active_config(base_url, agent_id, team_id, access_token)
-        else:
-            raise ValueError(f"Failed to fetch Dome config from Console: {e}") from e
+        raise ValueError(f"Failed to fetch Dome config from Console: {e}") from e
 
-    with open(config_json_path, "w", encoding="utf-8") as f:
-        json.dump(config_dict, f, indent=2, ensure_ascii=False)
+    _write_json(config_json_path, config_dict)
     metadata = {
         "config_id": config_dict.get("id"),
         "updated_at": config_dict.get("updated_at"),
@@ -225,8 +265,7 @@ def load_dome_config_from_api(
         "team_id": team_id,
         "agent_id": agent_id,
     }
-    with open(metadata_json_path, "w", encoding="utf-8") as f:
-        json.dump(metadata, f, indent=2)
+    _write_json(metadata_json_path, metadata)
 
     logger.info("Cached config to %s", config_json_path)
     return config_dict, access_token, token_expires_at

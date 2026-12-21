@@ -130,6 +130,20 @@ A guard block raises `ControlViolationError` in enforce mode, like a deny contro
 config has controls. `Dome.create_from_vijil_agent(..., team_id=...)` is
 deprecated and returns a `VijilDome`.
 
+### Load Policies resolved by Console
+
+```python
+dome = VijilDome.create_from_policy_resolution(
+    client_id, client_secret, team_id, agent_id=..., person_id=..., device_id=...
+)
+```
+
+Posts to `/v1/policy-resolution/resolve` with `X-Vijil-Team`. Separate from
+`create_from_api`. Change detection hashes `config_body`. Network errors, 5xx and
+malformed responses fall back to the last cached config; rejections (401, 403,
+404, 409, 422) raise `PolicyResolutionError`. `config_has_changed()` never
+touches the cache.
+
 ### Send telemetry to Console
 
 ```python

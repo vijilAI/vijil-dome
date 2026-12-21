@@ -442,3 +442,16 @@ def test_create_from_api_applies_guards_and_controls(mock_post, mock_get, tmp_pa
 
     assert dome.input_guardrail is not None
     assert len(dome.engine.controls) == 1
+
+
+def test_concurrent_cache_writes_do_not_collide(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vijil_dome.utils.api_config_loader import _write_json
+
+    path = tmp_path / "config.json"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda i: _write_json(path, {"i": i}), range(400)))
+
+    assert path.exists()
+    assert list(tmp_path.glob(".config.json.*")) == []
