@@ -323,6 +323,17 @@ def test_a_mismatch_error_names_the_packages_setting() -> None:
     assert "packages" in str(SensorMismatch(["pay"]))
 
 
+def test_a_project_module_held_in_a_container_is_traversed_by_the_names_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def digest(body: str) -> str:
+        (tmp_path / "held_rules.py").write_text(f"def is_pay(event):\n    return {body}\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        sys.modules.pop("held_rules", None)
+        source = "import held_rules\n\nTABLE = {'rule': held_rules}\n\ndef is_big(event):\n    return TABLE['rule'].is_pay(event)\n"
+        return fingerprint_of(tmp_path, source, packages=("held_rules",))
+
+    assert digest("1") != digest("2")
+
+
 def test_slot_backed_instance_state_is_part_of_the_fingerprint(tmp_path: Path) -> None:
     source = (
         "class Base:\n    __slots__ = ('floor',)\n\n"

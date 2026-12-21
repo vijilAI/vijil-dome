@@ -130,23 +130,23 @@ class _Walk:
                 return ["module", value.__name__]
             return ["module", value.__name__, {n: self.dependency(getattr(value, n), seen, inner, used) for n in sorted(used) if hasattr(value, n)}]
         if isinstance(value, types.MethodType):
-            return ["method", self.dependency(value.__func__, seen, inner), self.dependency(value.__self__, seen, inner)]
+            return ["method", self.dependency(value.__func__, seen, inner, used), self.dependency(value.__self__, seen, inner, used)]
         if isinstance(value, functools.partial):
-            keywords = {k: self.dependency(v, seen, inner) for k, v in sorted(value.keywords.items())}
-            return ["partial", self.dependency(value.func, seen, inner), [self.dependency(a, seen, inner) for a in value.args], keywords]
+            keywords = {k: self.dependency(v, seen, inner, used) for k, v in sorted(value.keywords.items())}
+            return ["partial", self.dependency(value.func, seen, inner, used), [self.dependency(a, seen, inner, used) for a in value.args], keywords]
         if not isinstance(value, type) and not self.is_project(type(value)) and callable(getattr(value, "__wrapped__", None)):
-            return ["wrapped", self.dependency(value.__wrapped__, seen, inner)]
+            return ["wrapped", self.dependency(value.__wrapped__, seen, inner, used)]
         if isinstance(value, re.Pattern):
             return ["pattern", repr(value.pattern), value.flags]
         if isinstance(value, (list, tuple)):
-            return [type(value).__name__, [self.dependency(item, seen, inner) for item in value]]
+            return [type(value).__name__, [self.dependency(item, seen, inner, used) for item in value]]
         if isinstance(value, (set, frozenset)):
-            return [type(value).__name__, sorted((self.dependency(item, seen, inner) for item in value), key=repr)]
+            return [type(value).__name__, sorted((self.dependency(item, seen, inner, used) for item in value), key=repr)]
         if isinstance(value, dict):
-            return ["dict", [[self.dependency(k, seen, inner), self.dependency(v, seen, inner)] for k, v in value.items()]]
+            return ["dict", [[self.dependency(k, seen, inner, used), self.dependency(v, seen, inner, used)] for k, v in value.items()]]
         kind = type(value)
         if not isinstance(value, type) and self.is_project(kind):
-            return ["instance", self.klass(kind, seen, inner), self.dependency(_state(value), seen, inner)]
+            return ["instance", self.klass(kind, seen, inner), self.dependency(_state(value), seen, inner, used)]
         module, qualname = getattr(value, "__module__", None), getattr(value, "__qualname__", None)
         if module and qualname:
             return ["ref", module, qualname]
