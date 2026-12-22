@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("mcp")
 
-from mcp.types import CallToolResult, EmbeddedResource, TextContent, TextResourceContents  # noqa: E402
+from mcp.types import CallToolResult, EmbeddedResource, ResourceLink, TextContent, TextResourceContents  # noqa: E402
 
 from vijil_dome.frv import AsyncDomeNormsClient, SensorRegistry  # noqa: E402
 from vijil_dome.frv.hooks import Placement, Placements  # noqa: E402
@@ -142,6 +142,16 @@ async def test_structured_content_of_an_error_result_is_checked_beside_the_error
     reply = CallToolResult(content=[TextContent(type="text", text="failed")], structuredContent={"detail": "ssn 123-45-6789"}, isError=True)
     server = RuleServer({})
     await hooked(server, FakeMCP({"lookup": reply}), sensors, ["leaks_ssn"]).call_tool("lookup", {})
+    assert reading_of(server, "leaks_ssn") is True
+
+
+@pytest.mark.asyncio
+async def test_what_a_resource_link_says_is_checked() -> None:
+    sensors = SensorRegistry()
+    sensors.add("leaks_ssn", lambda event: "123-45-6789" in str(event.get("result", "")), on="tool_result")
+    link = ResourceLink(type="resource_link", name="report", uri="file:///r.txt", description="ssn 123-45-6789")
+    server = RuleServer({})
+    await hooked(server, FakeMCP({"read": result_of(blocks=[link])}), sensors, ["leaks_ssn"]).call_tool("read", {})
     assert reading_of(server, "leaks_ssn") is True
 
 

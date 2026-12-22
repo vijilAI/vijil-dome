@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from mcp import ClientSession
-from mcp.types import CallToolResult, EmbeddedResource, TextContent, TextResourceContents
+from mcp.types import CallToolResult, EmbeddedResource, ResourceLink, TextContent, TextResourceContents
 
 from vijil_dome.frv.client import AsyncDomeNormsClient
 from vijil_dome.frv.hooks import HookCore, Placements, policy_message
@@ -17,13 +17,15 @@ from vijil_dome.frv.session import AsyncSession
 
 
 def text_of(result: CallToolResult) -> str:
-    """Every piece of text the model is shown: text blocks and the text of embedded resources."""
+    """Every piece of text the model is shown: text blocks, the text of embedded resources, and what a resource link says."""
     parts = []
     for block in result.content:
         if isinstance(block, TextContent):
             parts.append(block.text)
         elif isinstance(block, EmbeddedResource) and isinstance(block.resource, TextResourceContents):
             parts.append(block.resource.text)
+        elif isinstance(block, ResourceLink):
+            parts.append(" ".join(str(v) for v in (block.name, block.title, block.description, block.uri) if v))
     return "".join(parts)
 
 
