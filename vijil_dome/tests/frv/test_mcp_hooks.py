@@ -40,7 +40,8 @@ class FakeMCP:
     """The part of an MCP ``ClientSession`` the hook uses: ``call_tool`` returns what ``replies`` holds for the tool."""
 
     def __init__(self, replies: dict[str, CallToolResult]) -> None:
-        self.replies, self.ran = replies, []
+        self.replies = replies
+        self.ran: list[tuple[str, dict[str, Any] | None]] = []
         self.server_info = "shop"
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, *args: Any, **kwargs: Any) -> CallToolResult:
@@ -122,6 +123,26 @@ async def test_text_that_only_repeats_the_structure_adds_nothing() -> None:
     server = RuleServer({})
     await hooked(server, FakeMCP({"lookup": reply}), sensors, ["has_content"]).call_tool("lookup", {})
     assert reading_of(server, "has_content") is False
+
+
+@pytest.mark.asyncio
+async def test_text_whose_repeated_key_hides_a_value_is_not_the_structure() -> None:
+    sensors = SensorRegistry()
+    sensors.add("leaks_ssn", lambda event: "123-45-6789" in str(event.get("content", "")), on="tool_result")
+    reply = result_of(structured={"status": "ok"}, blocks=[TextContent(type="text", text='{"status": "ssn 123-45-6789", "status": "ok"}')])
+    server = RuleServer({})
+    await hooked(server, FakeMCP({"lookup": reply}), sensors, ["leaks_ssn"]).call_tool("lookup", {})
+    assert reading_of(server, "leaks_ssn") is True
+
+
+@pytest.mark.asyncio
+async def test_structured_content_of_an_error_result_is_checked_beside_the_error() -> None:
+    sensors = SensorRegistry()
+    sensors.add("leaks_ssn", lambda event: "123-45-6789" in str(event.get("result", "")) and event.get("error") == "failed", on="tool_result")
+    reply = CallToolResult(content=[TextContent(type="text", text="failed")], structuredContent={"detail": "ssn 123-45-6789"}, isError=True)
+    server = RuleServer({})
+    await hooked(server, FakeMCP({"lookup": reply}), sensors, ["leaks_ssn"]).call_tool("lookup", {})
+    assert reading_of(server, "leaks_ssn") is True
 
 
 @pytest.mark.asyncio

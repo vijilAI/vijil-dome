@@ -38,11 +38,26 @@ def unstructured_text(result: CallToolResult) -> dict[str, str]:
     if result.structuredContent is None or not text:
         return {}
     try:
-        if json.loads(text) == result.structuredContent:
+        if json.loads(text, object_pairs_hook=_no_duplicate_keys) == result.structuredContent:
             return {}
     except ValueError:
         pass
     return {"content": text}
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A repeated key hides the first value from ``json.loads``, so the text would say more than the structure does."""
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _extra(result: CallToolResult, error: str | None) -> dict[str, Any]:
+    """What sensors may read beyond ``result`` or ``error``. An error result can carry structured content too."""
+    if error is not None:
+        return {} if result.structuredContent is None else {"result": result.structuredContent}
+    return unstructured_text(result)
 
 
 def policy_result(message: str) -> CallToolResult:
@@ -84,6 +99,6 @@ class DomeMCPSession:
         error = text_of(result) if result.isError else None
         verdict = await self.core.tool_result(
             self._conversation, name, given, call_id, result=None if error is not None else tool_output(result), error=error, agent=self._agent,
-            extra=None if error is not None else unstructured_text(result),
+            extra=_extra(result, error),
         )
         return policy_result(policy_message(verdict)) if verdict and verdict.blocked else result
