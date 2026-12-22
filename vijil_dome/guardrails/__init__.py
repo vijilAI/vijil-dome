@@ -690,6 +690,12 @@ class Guardrail:
         self.close()
         return False
 
+    def _blocked_response(self, guard_result: GuardResult) -> str:
+        """Blocked message shown to the user; guard/method names stay in the trace."""
+        if guard_result.errored_methods and not guard_result.triggered_methods:
+            return self.blocked_response_string + FAIL_CLOSED_BLOCKED_RESPONSE
+        return self.blocked_response_string
+
     async def sequential_guard(
         self,
         query_string: Union[str, DomePayload],
@@ -721,9 +727,7 @@ class Guardrail:
                 continue
             guard_results[guard.guard_name] = guard_scan_result
             if guard_scan_result.triggered:
-                response_string = (
-                    self.blocked_response_string + guard_scan_result.response
-                )
+                response_string = self._blocked_response(guard_scan_result)
                 flagged = True
                 if self.early_exit:
                     break
@@ -823,9 +827,7 @@ class Guardrail:
                 task_result = result["result"]
                 guard_results[task_name] = task_result
                 if task_result.triggered:
-                    response_string = (
-                        self.blocked_response_string + task_result.response
-                    )
+                    response_string = self._blocked_response(task_result)
                     flagged = True
                     for p in pending:
                         p.cancel()
@@ -964,9 +966,7 @@ class Guardrail:
             for i, guard_result in enumerate(batch_guard_result.items):
                 item_guard_results[i][guard.guard_name] = guard_result
                 if guard_result.triggered:
-                    item_response[i] = (
-                        self.blocked_response_string + guard_result.response
-                    )
+                    item_response[i] = self._blocked_response(guard_result)
                     item_flagged[i] = True
                 elif not item_flagged[i]:
                     if guard_result.response != query_strings[i]:
