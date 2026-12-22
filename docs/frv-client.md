@@ -220,7 +220,7 @@ result = await session.call_tool("pay", {"amount": 5})
 await session.end()
 ```
 
-A held-back call is not sent, and the model gets an error result whose text is the policy message (prefixed `[Policy] `). A held-back result is replaced the same way. Sensors on `tool_result` read `result` (the structured content, or the joined text) and `error` (the text of an error result).
+A held-back call is not sent, and the model gets an error result whose text is the policy message (prefixed `[Policy] `). A held-back result is replaced the same way. Sensors on `tool_result` read `result` (the structured content, or the joined text, including the text of embedded resources) and `error` (the text of an error result). When a server returns text that says more than its structured content, the text is also in `content`; text that only repeats the structure as JSON is not.
 
 ## Errors
 

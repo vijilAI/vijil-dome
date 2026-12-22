@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from mcp import ClientSession
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, EmbeddedResource, TextContent, TextResourceContents
 
 from vijil_dome.frv.client import AsyncDomeNormsClient
 from vijil_dome.frv.hooks import HookCore, Placements, policy_message
@@ -16,11 +17,32 @@ from vijil_dome.frv.session import AsyncSession
 
 
 def text_of(result: CallToolResult) -> str:
-    return "".join(block.text for block in result.content if isinstance(block, TextContent))
+    """Every piece of text the model is shown: text blocks and the text of embedded resources."""
+    parts = []
+    for block in result.content:
+        if isinstance(block, TextContent):
+            parts.append(block.text)
+        elif isinstance(block, EmbeddedResource) and isinstance(block.resource, TextResourceContents):
+            parts.append(block.resource.text)
+    return "".join(parts)
 
 
 def tool_output(result: CallToolResult) -> Any:
     return result.structuredContent if result.structuredContent is not None else text_of(result)
+
+
+def unstructured_text(result: CallToolResult) -> dict[str, str]:
+    """The model-visible text, as the ``content`` field, when it says more than ``structuredContent`` does.
+    A server that returns both usually repeats the structure as JSON text; that adds nothing."""
+    text = text_of(result)
+    if result.structuredContent is None or not text:
+        return {}
+    try:
+        if json.loads(text) == result.structuredContent:
+            return {}
+    except ValueError:
+        pass
+    return {"content": text}
 
 
 def policy_result(message: str) -> CallToolResult:
@@ -62,5 +84,6 @@ class DomeMCPSession:
         error = text_of(result) if result.isError else None
         verdict = await self.core.tool_result(
             self._conversation, name, given, call_id, result=None if error is not None else tool_output(result), error=error, agent=self._agent,
+            extra=None if error is not None else unstructured_text(result),
         )
         return policy_result(policy_message(verdict)) if verdict and verdict.blocked else result

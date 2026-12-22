@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("mcp")
 
-from mcp.types import CallToolResult, TextContent  # noqa: E402
+from mcp.types import CallToolResult, EmbeddedResource, TextContent, TextResourceContents  # noqa: E402
 
 from vijil_dome.frv import AsyncDomeNormsClient, SensorRegistry  # noqa: E402
 from vijil_dome.frv.hooks import Placement, Placements  # noqa: E402
@@ -93,6 +93,45 @@ async def test_a_failing_tool_is_an_error_to_the_sensors_and_reaches_the_model_a
     assert result.isError and text(result) == "card declined"
     (reading,) = [c[2]["aps"] for c in server.calls if c[1].endswith("/events") and c[2]["kind"] == "tool_result"]
     assert reading == {"tool_failed": True}
+
+
+def result_of(*, structured: Any = None, blocks: list[Any]) -> CallToolResult:
+    return CallToolResult(content=blocks, structuredContent=structured, isError=False)
+
+
+def reading_of(server: RuleServer, fact: str) -> Any:
+    (aps,) = [c[2]["aps"] for c in server.calls if c[1].endswith("/events") and c[2]["kind"] == "tool_result"]
+    return aps[fact]
+
+
+@pytest.mark.asyncio
+async def test_text_the_model_sees_beside_structured_content_is_checked_too() -> None:
+    sensors = SensorRegistry()
+    sensors.add("leaks_ssn", lambda event: "123-45-6789" in str(event.get("content", "")), on="tool_result")
+    reply = result_of(structured={"status": "ok"}, blocks=[TextContent(type="text", text="ssn 123-45-6789")])
+    server = RuleServer({})
+    await hooked(server, FakeMCP({"lookup": reply}), sensors, ["leaks_ssn"]).call_tool("lookup", {})
+    assert reading_of(server, "leaks_ssn") is True
+
+
+@pytest.mark.asyncio
+async def test_text_that_only_repeats_the_structure_adds_nothing() -> None:
+    sensors = SensorRegistry()
+    sensors.add("has_content", lambda event: "content" in event, on="tool_result")
+    reply = result_of(structured={"status": "ok"}, blocks=[TextContent(type="text", text='{"status": "ok"}')])
+    server = RuleServer({})
+    await hooked(server, FakeMCP({"lookup": reply}), sensors, ["has_content"]).call_tool("lookup", {})
+    assert reading_of(server, "has_content") is False
+
+
+@pytest.mark.asyncio
+async def test_text_in_an_embedded_resource_is_checked() -> None:
+    sensors = SensorRegistry()
+    sensors.add("leaks_ssn", lambda event: "123-45-6789" in str(event.get("result", "")), on="tool_result")
+    resource = EmbeddedResource(type="resource", resource=TextResourceContents(uri="file:///a.txt", text="ssn 123-45-6789"))
+    server = RuleServer({})
+    await hooked(server, FakeMCP({"read": result_of(blocks=[resource])}), sensors, ["leaks_ssn"]).call_tool("read", {})
+    assert reading_of(server, "leaks_ssn") is True
 
 
 @pytest.mark.asyncio
