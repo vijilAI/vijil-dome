@@ -208,6 +208,20 @@ Every event carries `agent`, the name of the agent that produced it (Strands `Ag
 
 ADK wraps a tool's non-dict return as `{"result": value}`; pass `unwrap_result=True` so sensors read the bare value. Call `await handler.end()` (Strands) or `await plugin.end(session_id, app_name=..., user_id=...)` (ADK) when the conversation is over.
 
+## MCP
+
+`DomeMCPSession` stands in for an MCP `ClientSession` in the agent. Its `call_tool` is checked before the call reaches the MCP server and again on the result; every other attribute is the wrapped session's.
+
+```python
+from vijil_dome.frv.mcp import DomeMCPSession
+
+session = DomeMCPSession(mcp_session, client, placements, conversation_id, agent="shop")
+result = await session.call_tool("pay", {"amount": 5})
+await session.end()
+```
+
+A held-back call is not sent, and the model gets an error result whose text is the policy message (prefixed `[Policy] `). A held-back result is replaced the same way. Sensors on `tool_result` read `result` (the structured content, or the joined text, including the text of embedded resources) and `error` (the text of an error result). When a server returns text that says more than its structured content, the text is also in `content`; text that only repeats the structure as JSON is not.
+
 ## Errors
 
 `ServerUnavailable` (after retries), `ApiError` (`.code`, `.status`; e.g. `session_ended`),
@@ -217,5 +231,5 @@ one the policy pins; `.aps` lists them), `DomeBlocked`,
 
 ## Not here yet
 
-Other framework glue (ADK, Strands, MCP); caller auth (the server does not check callers yet); server-side
+Framework glue beyond LangGraph, Strands, ADK and an MCP client session (an MCP server-side hook is not here); caller auth (the server does not check callers yet); server-side
 `match` sensors (a policy that uses one is refused at session start); Console as the source of an agent's policy.

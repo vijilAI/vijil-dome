@@ -77,6 +77,8 @@ class HookCore:
         return await self._check(conversation, self.placements.for_tool(tool).before, agent, tool=tool, args=dict(args), call_id=call_id)
 
     async def tool_result(self, conversation: str, tool: str, args: Mapping[str, Any], call_id: str, *,
-                          result: Any = None, error: str | None = None, agent: str = "") -> Verdict | None:
+                          result: Any = None, error: str | None = None, agent: str = "",
+                          extra: Mapping[str, Any] | None = None) -> Verdict | None:
         fields = {"error": error} if error is not None else {"result": result}
+        fields.update(extra or {})
         return await self._check(conversation, self.placements.for_tool(tool).after, agent, tool=tool, args=dict(args), call_id=call_id, **fields)
