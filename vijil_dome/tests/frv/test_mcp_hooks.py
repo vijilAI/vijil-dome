@@ -39,14 +39,17 @@ class RuleServer(FakeServer):
 class FakeMCP:
     """The part of an MCP ``ClientSession`` the hook uses: ``call_tool`` returns what ``replies`` holds for the tool."""
 
-    def __init__(self, replies: dict[str, CallToolResult]) -> None:
+    def __init__(self, replies: dict[str, CallToolResult | Exception]) -> None:
         self.replies = replies
         self.ran: list[tuple[str, dict[str, Any] | None]] = []
         self.server_info = "shop"
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, *args: Any, **kwargs: Any) -> CallToolResult:
         self.ran.append((name, arguments))
-        return self.replies[name]
+        reply = self.replies[name]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 def said(text: str, *, error: bool = False) -> CallToolResult:
@@ -163,6 +166,36 @@ async def test_text_in_an_embedded_resource_is_checked() -> None:
     server = RuleServer({})
     await hooked(server, FakeMCP({"read": result_of(blocks=[resource])}), sensors, ["leaks_ssn"]).call_tool("read", {})
     assert reading_of(server, "leaks_ssn") is True
+
+
+@pytest.mark.asyncio
+async def test_the_uri_of_an_embedded_resource_is_checked() -> None:
+    sensors = SensorRegistry()
+    sensors.add("leaks_ssn", lambda event: "123-45-6789" in str(event.get("result", "")), on="tool_result")
+    resource = EmbeddedResource(type="resource", resource=TextResourceContents(uri="file:///reports/123-45-6789.txt", text="ok"))
+    server = RuleServer({})
+    await hooked(server, FakeMCP({"read": result_of(blocks=[resource])}), sensors, ["leaks_ssn"]).call_tool("read", {})
+    assert reading_of(server, "leaks_ssn") is True
+
+
+@pytest.mark.asyncio
+async def test_separate_blocks_are_not_fused() -> None:
+    sensors = SensorRegistry()
+    sensors.add("fused", lambda event: "41111111" in str(event.get("result", "")), on="tool_result")
+    blocks = [TextContent(type="text", text="account 4111"), TextContent(type="text", text="1111 ok")]
+    server = RuleServer({})
+    await hooked(server, FakeMCP({"read": result_of(blocks=blocks)}), sensors, ["fused"]).call_tool("read", {})
+    assert reading_of(server, "fused") is False
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_raises_reaches_the_sensors_as_an_error_and_still_raises() -> None:
+    sensors = SensorRegistry()
+    sensors.add("timed_out", lambda event: event.get("error") == "read timed out", on="tool_result")
+    server, mcp = RuleServer({}), FakeMCP({"pay": TimeoutError("read timed out")})
+    with pytest.raises(TimeoutError):
+        await hooked(server, mcp, sensors, ["timed_out"]).call_tool("pay", {"amount": 5})
+    assert reading_of(server, "timed_out") is True
 
 
 @pytest.mark.asyncio

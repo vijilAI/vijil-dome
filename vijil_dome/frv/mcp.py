@@ -17,16 +17,16 @@ from vijil_dome.frv.session import AsyncSession
 
 
 def text_of(result: CallToolResult) -> str:
-    """Every piece of text the model is shown: text blocks, the text of embedded resources, and what a resource link says."""
+    """Every piece of text the model is shown, one block per line: text blocks, embedded resources with their URI, and what a resource link says."""
     parts = []
     for block in result.content:
         if isinstance(block, TextContent):
             parts.append(block.text)
         elif isinstance(block, EmbeddedResource) and isinstance(block.resource, TextResourceContents):
-            parts.append(block.resource.text)
+            parts.append(f"{block.resource.uri}\n{block.resource.text}")
         elif isinstance(block, ResourceLink):
             parts.append(" ".join(str(v) for v in (block.name, block.title, block.description, block.uri) if v))
-    return "".join(parts)
+    return "\n".join(parts)
 
 
 def tool_output(result: CallToolResult) -> Any:
@@ -97,7 +97,11 @@ class DomeMCPSession:
         verdict = await self.core.tool_call(self._conversation, name, given, call_id, self._agent)
         if verdict and verdict.blocked:
             return policy_result(policy_message(verdict))
-        result = await self._session.call_tool(name, given or None, *args, **kwargs)
+        try:
+            result = await self._session.call_tool(name, given or None, *args, **kwargs)
+        except Exception as exc:
+            await self.core.tool_result(self._conversation, name, given, call_id, result=None, error=str(exc), agent=self._agent)
+            raise
         error = text_of(result) if result.isError else None
         verdict = await self.core.tool_result(
             self._conversation, name, given, call_id, result=None if error is not None else tool_output(result), error=error, agent=self._agent,
