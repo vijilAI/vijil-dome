@@ -54,8 +54,7 @@ def cancel_run(message: str) -> Transform:
 
 class DomeIntervention(InterventionHandler):
     """One Dome session per ``conversation`` (default: one per handler). A steered reply is retried with the
-    guidance up to ``max_reply_retries`` times, then replaced by it. ``blocked_message`` is what
-    the user reads when their message or the reply is denied."""
+    guidance up to ``max_reply_retries`` times, then replaced by it."""
 
     name = "dome"
     on_error = "deny"
