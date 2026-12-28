@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from vijil_dome.frv import DomeNormsClient, SensorMismatch, SensorRegistry, claude_code
+from vijil_dome.frv.session import FailMode
 
 
 class FakeServer:
@@ -52,7 +53,7 @@ def hook(name: str, session: str = "s1", **fields) -> dict:
     return {"session_id": session, "hook_event_name": name, "cwd": "/repo", **tool, **fields}
 
 
-def run(server: FakeServer, state: Path, event: dict, sensors: SensorRegistry | None = None, fail_mode: str = "block"):
+def run(server: FakeServer, state: Path, event: dict, sensors: SensorRegistry | None = None, fail_mode: FailMode = "block"):
     """One hook, with a client of its own as each hook process has."""
     http = httpx.Client(base_url="http://dome", transport=httpx.MockTransport(server))
     registry = sensors or SensorRegistry()
