@@ -137,6 +137,9 @@ def _released_version(plugin: Path) -> str | None:
 def _facts(policy: Path, sensors: Path) -> list[dict[str, Any]]:
     """Each fact's name and the events it reads: all a laptop may know of the policy."""
     aps = yaml.safe_load(policy.read_text()).get("aps", [])
+    remote = [ap["name"] for ap in aps if ap.get("kind", "python") != "python"]
+    if remote:
+        raise PluginError(f"{', '.join(remote)} cannot be checked on laptops, and the server refuses sessions under a rule that uses such a fact: publish the policy with a Python sensor for each")
     unpinned = [ap["name"] for ap in aps if not ap.get("sensor_digest")]
     if unpinned:
         raise PluginError(f"the policy has no sensor digest for {', '.join(unpinned)}: publish it with sensor digests, or pin a local copy with vijil_dome.frv.pin")

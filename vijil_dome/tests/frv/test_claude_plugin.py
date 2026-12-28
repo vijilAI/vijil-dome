@@ -152,6 +152,15 @@ def test_a_policy_published_without_digests_is_named_as_the_problem(tmp_path, in
     assert "no sensor digest for pushes" in capsys.readouterr().out
 
 
+def test_a_fact_without_a_python_sensor_is_named_as_the_problem(tmp_path, inputs, capsys):
+    policy = read(inputs[0])
+    policy["aps"].append({"name": "needle", "kind": "match", "target": ["user_input"], "evaluator": "regex"})
+    inputs[0].write_text(json.dumps(policy))
+    code, out = run(tmp_path, inputs)
+    said = capsys.readouterr().out
+    assert code == 2 and "needle cannot be checked on laptops" in said and "pushes" not in said and not out.exists()
+
+
 def test_sensors_the_server_would_refuse_are_not_shipped(tmp_path, inputs, capsys):
     (inputs[1] / "pushes.py").write_text("def pushes(event):\n    return False\n")
     code, out = run(tmp_path, inputs)
