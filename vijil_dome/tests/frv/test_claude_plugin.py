@@ -75,6 +75,13 @@ def test_the_plugin_runs_without_the_sdk_installed(tmp_path, inputs):
     assert json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny", done.stderr
 
 
+def test_an_old_python_is_named_as_the_problem(tmp_path, inputs):
+    _, out = run(tmp_path, inputs)
+    script = f"import runpy, sys; sys.version_info = (3, 9); runpy.run_path({str(out / 'plugins/acme-policy/runtime/run.py')!r})"
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=20, check=False)
+    assert done.returncode == 1 and "3.10 or later" in done.stderr
+
+
 @pytest.mark.parametrize(("unreachable", "on_failure"), [("block", "block"), ("allow", "continue")])
 def test_a_crashed_hook_does_what_an_unreachable_server_does(tmp_path, inputs, unreachable, on_failure):
     _, out = run(tmp_path, inputs, unreachable=unreachable)

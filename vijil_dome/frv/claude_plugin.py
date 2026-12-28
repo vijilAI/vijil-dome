@@ -30,6 +30,9 @@ _GITHUB_REPO = re.compile(r"[\w.-]+/[\w.-]+")
 _RUN = '''import sys
 from pathlib import Path
 
+if sys.version_info < (3, 10):
+    sys.exit("Your company's policy check needs python3 to be version 3.10 or later. Please ask your IT team to update it.")
+
 sys.path.insert(0, str(Path(__file__).parent / "lib"))
 from vijil_dome.frv.claude_code import main  # noqa: E402
 
