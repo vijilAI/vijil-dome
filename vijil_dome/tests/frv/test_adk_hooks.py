@@ -13,6 +13,7 @@ from google.adk.agents import LlmAgent, LoopAgent, SequentialAgent  # noqa: E402
 from vijil_dome.frv import AsyncDomeNormsClient, SensorRegistry  # noqa: E402
 from vijil_dome.frv.adk import DomePlugin  # noqa: E402
 from vijil_dome.frv.hooks import Placement, Placements  # noqa: E402
+from vijil_dome.frv.models import BLOCKED_MESSAGE, Verdict
 from vijil_dome.tests.frv.adk_fakes import AdkRun, ScriptedLlm, call, say  # noqa: E402
 from vijil_dome.tests.frv.test_sdk_unit import BASE, FakeServer  # noqa: E402
 
@@ -101,17 +102,36 @@ async def test_a_blocked_tool_result_is_replaced_before_the_model_sees_it() -> N
 
 
 @pytest.mark.asyncio
-async def test_a_blocked_final_reply_is_replaced_by_the_policy_message() -> None:
+async def test_a_denied_reply_never_names_the_rule_to_the_user_but_logs_it(caplog: pytest.LogCaptureFixture) -> None:
     srv = RuleServer({("final_response", ""): {"decision": "deny", "decided_by": [{"norm": "no_secrets"}]}})
     adk, _, _ = run(srv, [say("The password is hunter2.")])
-    assert await adk.ask("hi") == "[Policy] Blocked by policy: no_secrets."
+    assert await adk.ask("hi") == BLOCKED_MESSAGE
+    assert "no_secrets" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_steered_reply_shows_the_user_the_authors_words() -> None:
+    srv = RuleServer({("final_response", ""): {"decision": "steer", "steer": {"message": "Please verify your email first."}}})
+    adk, _, _ = run(srv, [say("It ships tomorrow.")])
+    assert await adk.ask("hi") == "Please verify your email first."
+
+
+def test_a_steer_without_a_message_still_gives_the_user_something_to_read() -> None:
+    assert Verdict("steer").user_message() == BLOCKED_MESSAGE and Verdict("allow").user_message() == ""
+
+
+@pytest.mark.asyncio
+async def test_the_agent_can_set_its_own_blocked_message() -> None:
+    client = dome(RuleServer({("final_response", ""): {"decision": "deny", "decided_by": [{"norm": "no_secrets"}]}}))
+    plugin = DomePlugin(client, placements(client), blocked_message="Call us on 555-0100.")
+    assert await AdkRun(agent(ScriptedLlm(script=[say("secret")]), []), [plugin]).ask("hi") == "Call us on 555-0100."
 
 
 @pytest.mark.asyncio
 async def test_a_blocked_user_message_halts_the_run_before_the_model() -> None:
     srv = RuleServer({("user_input", ""): {"decision": "deny", "decided_by": [{"norm": "no_abuse"}]}})
     adk, model, _ = run(srv, [say("never reached")])
-    assert await adk.ask("hi") == "[Policy] Blocked by policy: no_abuse."
+    assert await adk.ask("hi") == BLOCKED_MESSAGE
     assert model.requests == []
 
 

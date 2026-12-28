@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from vijil_dome.frv.models import BLOCKED_MESSAGE
+
 BINS = (os.environ.get("DOMENORMS_BIN"), os.environ.get("DOMEPOLICY_BIN"))
 pytestmark = [pytest.mark.skipif(not all(BINS), reason="set DOMENORMS_BIN and DOMEPOLICY_BIN"), pytest.mark.asyncio]
 
@@ -48,4 +50,4 @@ async def test_agent_is_held_to_the_policy_in_every_framework(url: str, framewor
     last_call_held_back = rule is not None and session["events"][-1]["kind"] == "tool_call"
     assert ran == (acted(session)[:-1] if last_call_held_back else acted(session))
     if rule == "r13":
-        assert outcome.replies[-1].startswith(("[Policy]", "Blocked by policy"))
+        assert outcome.replies[-1].startswith(("[Policy]", "Blocked by policy", BLOCKED_MESSAGE))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -9,8 +10,10 @@ from typing import Any
 from vijil_dome.frv.checkpoints import AsyncCheckpoint
 from vijil_dome.frv.client import AsyncDomeNormsClient
 from vijil_dome.frv.langgraph import AsyncDomeGuard
-from vijil_dome.frv.models import Ended, Verdict
+from vijil_dome.frv.models import BLOCKED_MESSAGE, Ended, Verdict
 from vijil_dome.frv.session import AsyncSession
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -46,13 +49,19 @@ class HookCore:
     """Runs the checkpoints of a :class:`Placements` in the conversation's Dome session. Every core on one client shares
     its sessions, so several agents with the same conversation id write to one session."""
 
-    def __init__(self, client: AsyncDomeNormsClient, placements: Placements) -> None:
-        self.client, self.placements = client, placements
+    def __init__(self, client: AsyncDomeNormsClient, placements: Placements, blocked_message: str = BLOCKED_MESSAGE) -> None:
+        self.client, self.placements, self.blocked_message = client, placements, blocked_message
         self._guard = shared_guard(client)
 
     @staticmethod
     def _config(conversation: str) -> dict[str, Any]:
         return {"configurable": {"thread_id": conversation}}
+
+    def user_message(self, verdict: Verdict) -> str:
+        """The text a user gets for a blocked message or reply; the log keeps which rules denied it."""
+        if verdict.denied:
+            logger.warning("dome denied a message or reply: %s", verdict.message)
+        return verdict.user_message(self.blocked_message)
 
     async def session(self, conversation: str) -> AsyncSession:
         return await self._guard.session(self._config(conversation))

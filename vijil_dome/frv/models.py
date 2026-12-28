@@ -7,6 +7,9 @@ from typing import Any
 
 from vijil_dome.frv.errors import DomeBlocked, DomeSteered
 
+#: What a user sees instead of a denied message or reply, unless the agent sets its own text.
+BLOCKED_MESSAGE = "Sorry, I can't help with that request."
+
 EVENT_KINDS = ("user_input", "llm_output", "tool_call", "tool_result", "final_response")
 _TOOL_KINDS = ("tool_call", "tool_result")
 
@@ -114,7 +117,7 @@ class Verdict:
 
     @property
     def message(self) -> str:
-        """What to tell the agent (the steer message) or the user (why it was blocked)."""
+        """What to tell the agent, or log. A denial names its rules, so show a user ``user_message()`` instead."""
         if self.steer:
             return self.steer.message
         if self.reason:
@@ -122,6 +125,12 @@ class Verdict:
         if self.denied and self.decided_by:
             return "Blocked by policy: " + ", ".join(sorted({d["norm"] for d in self.decided_by})) + "."
         return "Blocked by policy." if self.denied else ""
+
+    def user_message(self, blocked: str = BLOCKED_MESSAGE) -> str:
+        """What to show a user: the policy author's steer message, or ``blocked`` for a denial."""
+        if self.allowed:
+            return ""
+        return (self.message if self.steered else "") or blocked
 
     def raise_if_blocked(self) -> Verdict:
         if self.steered:
