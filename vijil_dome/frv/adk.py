@@ -18,7 +18,7 @@ from google.genai import types
 
 from vijil_dome.frv.client import AsyncDomeNormsClient
 from vijil_dome.frv.hooks import HookCore, Placements, policy_message
-from vijil_dome.frv.models import Ended
+from vijil_dome.frv.models import BLOCKED_MESSAGE, Ended
 from vijil_dome.frv.session import AsyncSession
 
 
@@ -52,12 +52,14 @@ def model_text(message: str) -> types.Content:
 
 
 class DomePlugin(BasePlugin):
-    """One Dome session per ADK session; ``unwrap_result`` shows sensors a tool's bare return, not ADK's ``{"result": v}``."""
+    """One Dome session per ADK session; ``unwrap_result`` shows sensors a tool's bare return, not ADK's ``{"result": v}``.
+    ``blocked_message`` is what the user reads when their message or the reply is denied."""
 
-    def __init__(self, client: AsyncDomeNormsClient, placements: Placements, *, name: str = "dome", unwrap_result: bool = False) -> None:
+    def __init__(self, client: AsyncDomeNormsClient, placements: Placements, *, name: str = "dome", unwrap_result: bool = False,
+                 blocked_message: str = BLOCKED_MESSAGE) -> None:
         super().__init__(name=name)
         self._unwrap_result = unwrap_result
-        self.core = HookCore(client, placements)
+        self.core = HookCore(client, placements, blocked_message)
         self._held_back: set[tuple[str, str]] = set()
         self._input_checked: set[str] = set()
 
@@ -85,7 +87,7 @@ class DomePlugin(BasePlugin):
             return None
         self._input_checked.add(callback_context.invocation_id)
         verdict = await self.core.user_input(self._key(callback_context), text_of(callback_context.user_content), agent.name)
-        return model_text(policy_message(verdict)) if verdict and verdict.blocked else None
+        return model_text(self.core.user_message(verdict)) if verdict and verdict.blocked else None
 
     async def before_tool_callback(self, *, tool: BaseTool, tool_args: dict[str, Any], tool_context: ToolContext) -> dict | None:
         verdict = await self.core.tool_call(self._key(tool_context), tool.name, tool_args, tool_context.function_call_id or "", tool_context.agent_name)
@@ -109,7 +111,7 @@ class DomePlugin(BasePlugin):
         if not is_final_reply(llm_response) or not ends_invocation(callback_context._invocation_context.agent):
             return None
         verdict = await self.core.final_response(self._key(callback_context), text_of(llm_response.content), callback_context.agent_name)
-        return LlmResponse(content=model_text(policy_message(verdict))) if verdict and verdict.blocked else None
+        return LlmResponse(content=model_text(self.core.user_message(verdict))) if verdict and verdict.blocked else None
 
     async def after_run_callback(self, *, invocation_context: Any) -> None:
         self._input_checked.discard(invocation_context.invocation_id)

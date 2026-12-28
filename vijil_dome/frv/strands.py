@@ -11,7 +11,7 @@ from strands.interventions import Deny, Guide, InterventionHandler, Proceed, Tra
 
 from vijil_dome.frv.client import AsyncDomeNormsClient
 from vijil_dome.frv.hooks import HookCore, Placements
-from vijil_dome.frv.models import Ended, Verdict
+from vijil_dome.frv.models import BLOCKED_MESSAGE, Ended, Verdict
 from vijil_dome.frv.session import AsyncSession, new_session_id
 
 
@@ -44,16 +44,26 @@ def replace_reply(message: str) -> Transform:
     return Transform(apply=apply)
 
 
+def cancel_run(message: str) -> Transform:
+    """End the run with ``message`` as written: Strands puts ``DENIED:`` or ``GUIDANCE:`` before a Deny or a Guide."""
+    def apply(event: Any) -> None:
+        event.cancel = message
+
+    return Transform(apply=apply)
+
+
 class DomeIntervention(InterventionHandler):
     """One Dome session per ``conversation`` (default: one per handler). A steered reply is retried with the
-    guidance up to ``max_reply_retries`` times, then replaced by it."""
+    guidance up to ``max_reply_retries`` times, then replaced by it. ``blocked_message`` is what
+    the user reads when their message or the reply is denied."""
 
     name = "dome"
     on_error = "deny"
 
     def __init__(self, client: AsyncDomeNormsClient, placements: Placements, *,
-                 conversation: str | Callable[[Any], str] | None = None, max_reply_retries: int = 2) -> None:
-        self.core = HookCore(client, placements)
+                 conversation: str | Callable[[Any], str] | None = None, max_reply_retries: int = 2,
+                 blocked_message: str = BLOCKED_MESSAGE) -> None:
+        self.core = HookCore(client, placements, blocked_message)
         self._conversation = conversation or new_session_id()
         self._max_reply_retries = max_reply_retries
         self._reply_retries: dict[int, int] = {}
@@ -68,11 +78,11 @@ class DomeIntervention(InterventionHandler):
     async def end(self, event: Any = None) -> Ended | None:
         return await self.core.end(self.conversation(event))
 
-    async def before_invocation(self, event: BeforeInvocationEvent, **kwargs: Any) -> Proceed | Deny | Guide:  # type: ignore[override]
+    async def before_invocation(self, event: BeforeInvocationEvent, **kwargs: Any) -> Proceed | Transform:  # type: ignore[override]
         self._reply_retries[id(event.agent)] = 0
         messages = [m for m in event.messages or [] if m.get("role") == "user"]
         verdict = await self.core.user_input(self.conversation(event), message_text(messages[-1]), event.agent.name) if messages else None
-        return self._refuse(verdict)
+        return cancel_run(self.core.user_message(verdict)) if verdict and verdict.blocked else Proceed()
 
     async def before_tool_call(self, event: BeforeToolCallEvent, **kwargs: Any) -> Proceed | Deny | Guide:  # type: ignore[override]
         use = event.tool_use
@@ -101,7 +111,7 @@ class DomeIntervention(InterventionHandler):
         if verdict.steered and self._reply_retries.get(id(event.agent), 0) < self._max_reply_retries:
             self._reply_retries[id(event.agent)] = self._reply_retries.get(id(event.agent), 0) + 1
             return Guide(feedback=verdict.message)
-        return replace_reply(verdict.message)
+        return replace_reply(self.core.user_message(verdict))
 
     @staticmethod
     def _refuse(verdict: Verdict | None) -> Proceed | Deny | Guide:

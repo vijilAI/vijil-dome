@@ -62,9 +62,11 @@ print(session.ended.violations)                              # norms that ended 
   `tool_result`, `final_response`. Pass a kind and name, or an event dict with a `type` key.
 * The event carries whatever your sensors need (a snapshot, a user id). **Only AP values are sent to the
   server, never the event.**
-* `Verdict` has `decision`, `allowed`, `steered`, `denied`, `message`, `route`, `decided_by`, `norms`,
+* `Verdict` has `decision`, `allowed`, `steered`, `denied`, `message`, `user_message()`, `route`, `decided_by`, `norms`,
   `sensed` (what each sensor said), `state_lost`, `degraded`. `v.raise_if_blocked()` raises `DomeSteered` or
   `DomeBlocked` if you prefer exceptions.
+* `v.message` is for the model and your logs: a denial's text names the rules. For a person, use `v.user_message()`: a
+  steer's own message, or a neutral text for a denial (`v.user_message("Please call us.")` sets yours).
 * Steps are numbered by the SDK. A retry resends the same step, so a lost response never counts an event
   twice. After an outage the SDK reads the server's step and carries on.
 * If the server cannot be reached or answers with a 5xx or an unreadable body, `fail_mode="block"` denies
@@ -198,11 +200,13 @@ app = App(name="shop", root_agent=root, plugins=[DomePlugin(client, placements)]
 | | Strands (`DomeIntervention`) | ADK (`DomePlugin`) |
 |---|---|---|
 | Session | one per handler, or `conversation=` | the ADK session id |
-| Blocked user message | run is denied | the root agent returns the policy message |
+| Blocked user message | the model is not called, the user gets the user message | the same |
 | Blocked tool call | tool is not run, the model is told why | tool is not run, the policy message is its result |
 | Blocked tool result | replaced by an error result | replaced by an error result |
-| Steered reply | model retried with the guidance (`max_reply_retries`), then replaced | replaced |
-| Denied reply | replaced | replaced |
+| Steered reply | model retried with the guidance (`max_reply_retries`), then replaced by the user message | replaced by the user message |
+| Denied reply | replaced by the user message | replaced by the user message |
+
+The user message is the policy's steer message, or `blocked_message=` (either adapter) for a denial. The rules behind a denial go to the log, not to the user. In LangGraph your own node writes the reply, so choose its text there: `state["dome"]["message"]` names the rules.
 
 Every event carries `agent`, the name of the agent that produced it (Strands `Agent(name=...)`, the ADK agent's name; for LangGraph pass `agent=` to `guard.node` and `guard.wrap`; for your own checks pass `agent=` to `check`). Sensors read it as `event.agent`, so one policy can tell several agents apart. It is not sent to the server: a norm sees only the facts your sensors derive from it. Several agents given the same `conversation` share one Dome session.
 
