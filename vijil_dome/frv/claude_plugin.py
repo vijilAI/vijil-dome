@@ -122,6 +122,9 @@ def _released_version(plugin: Path) -> str | None:
 def _facts(policy: Path, sensors: Path) -> list[dict[str, Any]]:
     """Each fact's name and the events it reads: all a laptop may know of the policy."""
     aps = yaml.safe_load(policy.read_text()).get("aps", [])
+    unpinned = [ap["name"] for ap in aps if not ap.get("sensor_digest")]
+    if unpinned:
+        raise PluginError(f"the policy has no sensor digest for {', '.join(unpinned)}: publish it with sensor digests, or pin a local copy with vijil_dome.frv.pin")
     try:
         pinned = pin_sensors(policy, load_sensors(sensors, policy, registry=SensorRegistry()), write=False)
     except PinError as exc:

@@ -109,6 +109,15 @@ def test_a_released_version_is_not_rebuilt_but_a_new_one_replaces_it(tmp_path, i
     assert (code, read(out / "plugins/acme-policy/.claude-plugin/plugin.json")["version"]) == (0, "1.1.0")
 
 
+def test_a_policy_published_without_digests_is_named_as_the_problem(tmp_path, inputs, capsys):
+    policy = read(inputs[0])
+    del policy["aps"][0]["sensor_digest"]
+    inputs[0].write_text(json.dumps(policy))
+    code, out = run(tmp_path, inputs)
+    assert code != 0 and not out.exists()
+    assert "no sensor digest for pushes" in capsys.readouterr().out
+
+
 def test_sensors_the_server_would_refuse_are_not_shipped(tmp_path, inputs, capsys):
     (inputs[1] / "pushes.py").write_text("def pushes(event):\n    return False\n")
     code, out = run(tmp_path, inputs)
