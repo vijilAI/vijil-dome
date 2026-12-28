@@ -12,7 +12,7 @@ import ssl
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -160,14 +160,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--unreachable", choices=("block", "allow"), default="block", help="what to do when the server cannot be reached")
     ap.add_argument("--ca-file", help="certificate authorities to trust for the server, in place of the public ones")
     args = ap.parse_args(argv)
-    sensors = load_sensors(args.sensors, args.facts, registry=SensorRegistry())
-    hook = json.load(sys.stdin)
-    with DomeNormsClient(args.server, args.agent, sensors, fail_mode=args.unreachable, retries=0, http_client=_http(args.server, deadline, args.ca_file)) as client:
-        try:
-            reply = check(client, args.state, hook)
-        except DomeNormsError as exc:
-            print(f"Vijil Dome refused to check this: {exc}", file=sys.stderr)
-            return _BLOCK
+    with redirect_stdout(sys.stderr):  # Claude Code reads stdout as the answer, so a sensor must not print there
+        sensors = load_sensors(args.sensors, args.facts, registry=SensorRegistry())
+        hook = json.load(sys.stdin)
+        with DomeNormsClient(args.server, args.agent, sensors, fail_mode=args.unreachable, retries=0, http_client=_http(args.server, deadline, args.ca_file)) as client:
+            try:
+                reply = check(client, args.state, hook)
+            except DomeNormsError as exc:
+                print(f"Vijil Dome refused to check this: {exc}", file=sys.stderr)
+                return _BLOCK
     if reply is not None:
         print(json.dumps(reply))
     return 0

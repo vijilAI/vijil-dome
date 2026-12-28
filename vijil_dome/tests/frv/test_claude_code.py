@@ -218,6 +218,14 @@ def test_a_proxy_the_person_sets_never_sees_a_check(argv, monkeypatch, capsys, v
     assert seen == [] and "deny" in capsys.readouterr().out
 
 
+def test_what_a_sensor_prints_stays_out_of_the_answer(argv, tmp_path, capsys):
+    (tmp_path / "sensors/runs_ls.py").write_text("print('loading')\ndef runs_ls(event):\n    print('checking')\n    return True\n")
+    assert claude_code.main(argv) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "loading" in err and "checking" in err
+
+
 def test_changed_sensors_block_with_a_reason_and_no_traceback(argv, monkeypatch, capsys):
     def refuse(*_):
         raise SensorMismatch(["runs_ls"])
