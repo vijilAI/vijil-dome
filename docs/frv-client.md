@@ -226,6 +226,10 @@ await session.end()
 
 A held-back call is not sent, and the model gets an error result whose text is the policy message (prefixed `[Policy] `). A held-back result is replaced the same way. Sensors on `tool_result` read `result` (the structured content, or the joined text, including the text of embedded resources) and `error` (the text of an error result). When a server returns text that says more than its structured content, the text is also in `content`; text that only repeats the structure as JSON is not.
 
+## Claude Code
+
+`python -m vijil_dome.frv.claude_plugin` builds a Claude Code plugin that checks every prompt, tool call, result and reply of a company's Claude Code against a published policy, and the managed settings with which an admin requires it. It holds the hook runner (`vijil_dome.frv.claude_code`), the sensors and the names of the facts; the rules stay on the server. It needs `python3` 3.11 or later on each machine, and Claude Code 2.1.295 or later.
+
 ## Errors
 
 `ServerUnavailable` (after retries), `ApiError` (`.code`, `.status`; e.g. `session_ended`),

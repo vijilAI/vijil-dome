@@ -1,0 +1,227 @@
+"""Build the plugin that makes a company's Claude Code follow a policy: a marketplace folder plus the managed settings that require it.
+
+The plugin holds the hook runner, the policy's sensors and the names of its facts. The rules stay on the Dome server."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+from dataclasses import dataclass, field
+from importlib import metadata
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from vijil_dome.frv.pin import PinError, pin_sensors
+from vijil_dome.frv.sensors import SensorRegistry, load_sensors
+
+HOOKS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop")
+_HOOK_SECONDS = 5
+_ON_CRASH = {"block": "block", "allow": "continue"}
+_RUNNER_MODULES = ("__init__", "checkpoints", "claude_code", "client", "errors", "fingerprint", "models", "sensors", "session", "transport")
+_RUNNER_LIBRARIES = ("httpx", "typing_extensions")
+_NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+_ANTHROPIC_NAME = re.compile(r"(claude|anthropics?|cc-plugin)(-|$)")
+_VERSION = re.compile(r"\d+\.\d+\.\d+")
+_GITHUB_REPO = re.compile(r"[\w.-]+/[\w.-]+")
+_RUN = '''import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent / "lib"))
+from vijil_dome.frv.claude_code import main  # noqa: E402
+
+raise SystemExit(main())
+'''
+
+
+class PluginError(ValueError):
+    """The plugin cannot be built from what was given."""
+
+
+@dataclass(frozen=True)
+class Labels:
+    """What people see. ``name`` and ``marketplace`` are permanent IDs; the rest can change in any version."""
+
+    name: str
+    marketplace: str
+    owner: str
+    version: str
+    display_name: str
+    description: str
+    category: str = "security"
+    tags: tuple[str, ...] = field(default=("policy",))
+
+    def __post_init__(self) -> None:
+        for value in (self.name, self.marketplace):
+            if not _NAME.fullmatch(value):
+                raise PluginError(f"{value!r} is not a usable name: use lowercase letters, digits and single hyphens")
+            if _ANTHROPIC_NAME.match(value):
+                raise PluginError(f"{value!r} is refused by Claude Code: names that start like Anthropic's own are reserved")
+        if not _VERSION.fullmatch(self.version):
+            raise PluginError(f"{self.version!r} is not a version such as 1.0.0")
+
+    @property
+    def plugin_id(self) -> str:
+        return f"{self.name}@{self.marketplace}"
+
+
+@dataclass(frozen=True)
+class Target:
+    server: str
+    agent: str
+    unreachable: str
+
+
+def build(out: Path, policy: Path, sensors: Path, labels: Labels, target: Target, source: str) -> Path:
+    """Write the marketplace to ``out`` and return the plugin's folder. A released version is never overwritten."""
+    plugin = out / "plugins" / labels.name
+    if _released_version(plugin) == labels.version:
+        raise PluginError(f"{labels.name} {labels.version} already exists: laptops update only when the version changes, so give a new --version")
+    facts = _facts(policy, sensors)
+    shutil.rmtree(plugin, ignore_errors=True)
+    _write_json(out / ".claude-plugin" / "marketplace.json", _marketplace(labels))
+    _write_json(out / "rollout" / "managed-settings.json", managed_settings(labels, source))
+    _write_json(plugin / ".claude-plugin" / "plugin.json", _manifest(labels))
+    _write_json(plugin / "hooks" / "hooks.json", {"hooks": {name: [{"hooks": [_hook(target)]}] for name in HOOKS}})
+    _write_json(plugin / "policy" / "facts.json", {"aps": facts})
+    (plugin / "policy" / "sensors").mkdir()
+    for fact in facts:
+        shutil.copy(sensors / f"{fact['name']}.py", plugin / "policy" / "sensors")
+    _copy_runner(plugin / "runtime")
+    return plugin
+
+
+def managed_settings(labels: Labels, source: str) -> dict[str, Any]:
+    """The settings an admin deploys: they install the plugin, keep it on, and make a scripted run wait for it."""
+    return {
+        "extraKnownMarketplaces": {labels.marketplace: {"source": _source(source), "autoUpdate": True}},
+        "enabledPlugins": {labels.plugin_id: True},
+        "env": {"CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1"},
+    }
+
+
+def _source(source: str) -> dict[str, str]:
+    if Path(source).is_absolute():
+        return {"source": "directory", "path": source}
+    if _GITHUB_REPO.fullmatch(source):
+        return {"source": "github", "repo": source}
+    return {"source": "git", "url": source}
+
+
+def _released_version(plugin: Path) -> str | None:
+    manifest = plugin / ".claude-plugin" / "plugin.json"
+    return json.loads(manifest.read_text())["version"] if manifest.exists() else None
+
+
+def _facts(policy: Path, sensors: Path) -> list[dict[str, Any]]:
+    """Each fact's name and the events it reads: all a laptop may know of the policy."""
+    aps = yaml.safe_load(policy.read_text()).get("aps", [])
+    try:
+        pinned = pin_sensors(policy, load_sensors(sensors, policy, registry=SensorRegistry()), write=False)
+    except PinError as exc:
+        raise PluginError(str(exc)) from exc
+    if pinned.changed:
+        raise PluginError(f"these sensors are not the ones the policy was signed with, so the server would refuse them: {', '.join(pinned.changed)}")
+    return [{"name": ap["name"], "target": ap["target"]} for ap in aps]
+
+
+def _marketplace(labels: Labels) -> dict[str, Any]:
+    entry = {**_shown(labels), "source": f"./plugins/{labels.name}", "category": labels.category, "tags": list(labels.tags)}
+    return {"name": labels.marketplace, "description": f"Claude Code plugins from {labels.owner}", "owner": {"name": labels.owner}, "plugins": [entry]}
+
+
+def _manifest(labels: Labels) -> dict[str, Any]:
+    return {**_shown(labels), "version": labels.version, "author": {"name": labels.owner}, "keywords": list(labels.tags)}
+
+
+def _shown(labels: Labels) -> dict[str, str]:
+    return {"name": labels.name, "displayName": labels.display_name, "description": labels.description}
+
+
+def _hook(target: Target) -> dict[str, Any]:
+    root = "${CLAUDE_PLUGIN_ROOT}"
+    options = {
+        "--server": target.server,
+        "--agent": target.agent,
+        "--sensors": f"{root}/policy/sensors",
+        "--facts": f"{root}/policy/facts.json",
+        "--state": "${CLAUDE_PLUGIN_DATA}/sessions",
+        "--unreachable": target.unreachable,
+    }
+    args = ["-I", f"{root}/runtime/run.py", *(part for option in options.items() for part in option)]
+    return {"type": "command", "command": "python3", "args": args, "timeout": _HOOK_SECONDS, "onFailure": _ON_CRASH[target.unreachable]}
+
+
+def _copy_runner(runtime: Path) -> None:
+    package = runtime / "lib" / "vijil_dome"
+    (package / "frv").mkdir(parents=True)
+    (package / "__init__.py").touch()
+    for module in _RUNNER_MODULES:
+        shutil.copy(Path(__file__).parent / f"{module}.py", package / "frv")
+    for library in _with_requirements(_RUNNER_LIBRARIES):
+        _copy_library(library, runtime / "lib")
+    (runtime / "run.py").write_text(_RUN)
+
+
+def _with_requirements(names: tuple[str, ...]) -> list[metadata.Distribution]:
+    """The installed distributions of these names and of everything they need; a requirement for another Python is not installed."""
+    found: dict[str, metadata.Distribution] = {}
+    waiting = list(names)
+    while waiting:
+        name = waiting.pop().lower().replace("_", "-")
+        if name in found:
+            continue
+        try:
+            found[name] = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            continue
+        waiting += [re.split(r"[^\w.-]", line, maxsplit=1)[0] for line in found[name].requires or [] if "extra ==" not in line]
+    return list(found.values())
+
+
+def _copy_library(library: metadata.Distribution, lib: Path) -> None:
+    for file in library.files or []:
+        if ".." in file.parts or "__pycache__" in file.parts:
+            continue
+        (lib / file).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(str(library.locate_file(file)), lib / file)
+
+
+def _write_json(path: Path, content: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(content, indent=2) + "\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m vijil_dome.frv.claude_plugin", description="Build a Claude Code plugin that enforces a published policy.")
+    ap.add_argument("out", type=Path, help="the marketplace repository's folder; an older version there is replaced")
+    ap.add_argument("--policy", required=True, type=Path, help="the published policy.yaml, with sensor digests")
+    ap.add_argument("--sensors", required=True, type=Path, help="folder with one <fact>.py per fact; the files are run")
+    ap.add_argument("--server", required=True, help="the Dome server's URL, as laptops reach it")
+    ap.add_argument("--agent", required=True, help="the agent ID the policy is assigned to")
+    ap.add_argument("--source", required=True, help="where laptops get the marketplace: a GitHub owner/repo, a git URL, or an absolute folder that IT controls")
+    ap.add_argument("--company", required=True, help="shown as the plugin's owner")
+    ap.add_argument("--name", required=True, help="the plugin's permanent ID, such as acme-policy")
+    ap.add_argument("--marketplace", required=True, help="the marketplace's permanent ID, such as acme-tools")
+    ap.add_argument("--version", required=True, help="raise it on every build, or laptops keep the old one")
+    ap.add_argument("--display-name", required=True, help="the name people see")
+    ap.add_argument("--description", required=True, help="one sentence people see: what is checked, and whom to ask")
+    ap.add_argument("--category", default="security")
+    ap.add_argument("--tag", action="append", dest="tags", help="repeat for more than one")
+    ap.add_argument("--unreachable", choices=("block", "allow"), required=True, help="what Claude Code does when the server cannot be reached")
+    args = ap.parse_args(argv)
+    try:
+        labels = Labels(args.name, args.marketplace, args.company, args.version, args.display_name, args.description, args.category, tuple(args.tags or ("policy",)))
+        plugin = build(args.out, args.policy, args.sensors, labels, Target(args.server, args.agent, args.unreachable), args.source)
+    except PluginError as exc:
+        print(exc)
+        return 2
+    print(f"built {labels.plugin_id} {labels.version} in {plugin}\nsettings for the admin: {args.out / 'rollout' / 'managed-settings.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
