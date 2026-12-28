@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from vijil_dome.frv.client import DomeNormsClient
-from vijil_dome.frv.errors import DomeNormsError, SessionEnded
+from vijil_dome.frv.errors import ApiError, DomeNormsError
 from vijil_dome.frv.models import Event, Verdict
 from vijil_dome.frv.sensors import SensorRegistry, load_sensors
 
@@ -115,11 +115,16 @@ def check(client: DomeNormsClient, state_dir: Path, hook: Hook) -> Hook | None:
     return answer(hook, verdict)
 
 
+_START_AGAIN = ("session_ended", "session_exists")  # the server let it expire, or its policy or sensors changed
+
+
 def _decide(client: DomeNormsClient, saved: SessionFile, session_id: str, event: Event) -> Verdict:
     history = saved.history(client.sensors.history) if client.sensors.reads_history else []
     try:
         return client.resume_session(f"{session_id}.{saved.restarts}", history).check(event)
-    except SessionEnded:
+    except ApiError as exc:
+        if exc.code not in _START_AGAIN:
+            raise
         saved.restart()
         return client.resume_session(f"{session_id}.{saved.restarts}", history).check(event)
 

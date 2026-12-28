@@ -16,6 +16,7 @@ class FakeServer:
         self.decision: dict = {"decision": "allow"}
         self.sessions: dict[str, list[dict]] = {}
         self.ended: set[str] = set()
+        self.outdated: set[str] = set()
         self.down = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -24,6 +25,8 @@ class FakeServer:
         session, _, action = request.url.path.split("/sessions/")[1].partition("/")
         if session in self.ended:
             return httpx.Response(410, json={"error": {"code": "session_ended", "message": "ended"}})
+        if session in self.outdated:
+            return httpx.Response(409, json={"error": {"code": "session_exists", "message": "started under other policies"}})
         events = self.sessions.setdefault(session, [])
         if request.method == "GET":
             return httpx.Response(200, json={"step": len(events)})
@@ -123,9 +126,10 @@ def test_events_are_kept_on_disk_only_when_a_sensor_reads_history(server, tmp_pa
     assert all(b"private-text" not in f.read_bytes() for f in tmp_path.iterdir())
 
 
-def test_a_session_the_server_dropped_starts_again(server, tmp_path):
+@pytest.mark.parametrize("why", ["ended", "outdated"])
+def test_a_session_the_server_dropped_starts_again(server, tmp_path, why):
     run(server, tmp_path, hook("PreToolUse"))
-    server.ended.add("s1.0")
+    getattr(server, why).add("s1.0")
     assert run(server, tmp_path, hook("PreToolUse")) is None
     run(server, tmp_path, hook("PreToolUse"))
     assert len(server.sessions["s1.1"]) == 2
