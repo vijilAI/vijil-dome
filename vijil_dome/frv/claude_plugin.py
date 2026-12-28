@@ -10,7 +10,7 @@ import re
 import shutil
 from dataclasses import dataclass, field
 from importlib import metadata
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -19,7 +19,7 @@ from vijil_dome.frv.pin import PinError, pin_sensors
 from vijil_dome.frv.sensors import SensorRegistry, load_sensors
 
 HOOKS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop")
-_HOOK_SECONDS = 5
+_HOOK_SECONDS = 10  # more than claude_code.CHECK_SECONDS, plus the time Python takes to start
 _ON_CRASH = {"block": "block", "allow": "continue"}
 _RUNNER_MODULES = ("__init__", "checkpoints", "claude_code", "client", "errors", "fingerprint", "models", "sensors", "session", "transport")
 _RUNNER_LIBRARIES = ("httpx", "typing_extensions")
@@ -30,8 +30,8 @@ _GITHUB_REPO = re.compile(r"[\w.-]+/[\w.-]+")
 _RUN = '''import sys
 from pathlib import Path
 
-if sys.version_info < (3, 10):
-    sys.exit("Your company's policy check needs python3 to be version 3.10 or later. Please ask your IT team to update it.")
+if sys.version_info < (3, 11):
+    sys.exit("Your company's policy check needs python3 to be version 3.11 or later. Please ask your IT team to update it.")
 
 sys.path.insert(0, str(Path(__file__).parent / "lib"))
 from vijil_dome.frv.claude_code import main  # noqa: E402
@@ -76,6 +76,11 @@ class Target:
     server: str
     agent: str
     unreachable: str
+    python: str
+
+    def __post_init__(self) -> None:
+        if self.python != "python3" and not (Path(self.python).is_absolute() or PureWindowsPath(self.python).is_absolute()):
+            raise PluginError(f"{self.python!r} is neither an absolute path nor python3")
 
 
 def build(out: Path, policy: Path, sensors: Path, labels: Labels, target: Target, source: str) -> Path:
@@ -158,7 +163,7 @@ def _hook(target: Target) -> dict[str, Any]:
         "--unreachable": target.unreachable,
     }
     args = ["-I", f"{root}/runtime/run.py", *(part for option in options.items() for part in option)]
-    return {"type": "command", "command": "python3", "args": args, "timeout": _HOOK_SECONDS, "onFailure": _ON_CRASH[target.unreachable]}
+    return {"type": "command", "command": target.python, "args": args, "timeout": _HOOK_SECONDS, "onFailure": _ON_CRASH[target.unreachable]}
 
 
 def _copy_runner(runtime: Path) -> None:
@@ -217,11 +222,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--description", required=True, help="one sentence people see: what is checked, and whom to ask")
     ap.add_argument("--category", default="security")
     ap.add_argument("--tag", action="append", dest="tags", help="repeat for more than one")
+    ap.add_argument("--python", required=True, help="Python 3.11 or later on laptops: an absolute path only administrators can change, or python3 to take the first one on each person's PATH, which they can replace")
     ap.add_argument("--unreachable", choices=("block", "allow"), required=True, help="what Claude Code does when the server cannot be reached")
     args = ap.parse_args(argv)
     try:
         labels = Labels(args.name, args.marketplace, args.company, args.version, args.display_name, args.description, args.category, tuple(args.tags or ("policy",)))
-        plugin = build(args.out, args.policy, args.sensors, labels, Target(args.server, args.agent, args.unreachable), args.source)
+        plugin = build(args.out, args.policy, args.sensors, labels, Target(args.server, args.agent, args.unreachable, args.python), args.source)
     except PluginError as exc:
         print(exc)
         return 2

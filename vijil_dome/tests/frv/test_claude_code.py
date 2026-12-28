@@ -2,7 +2,9 @@
 
 import io
 import json
+import sqlite3
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -100,10 +102,24 @@ def test_a_person_whose_prompt_is_blocked_does_not_see_the_rules_name(server, tm
     assert "acme" not in json.dumps(run(server, tmp_path, hook("UserPromptSubmit", prompt="x")))
 
 
-def test_a_held_reply_sends_claude_back_once(server, tmp_path):
+@pytest.mark.parametrize("fail_mode", ["block", "allow"])
+def test_a_check_out_of_time_counts_as_an_outage(server, tmp_path, fail_mode):
+    http = claude_code._http("http://127.0.0.1:9", deadline=time.monotonic() - 1)
+    with DomeNormsClient("http://dome", "a", SensorRegistry(), http_client=http, fail_mode=fail_mode, retries=0) as client:
+        out = claude_code.check(client, tmp_path, hook("PreToolUse"))
+    assert ("hookSpecificOutput" in out) == (fail_mode == "block")
+
+
+@pytest.mark.parametrize("decision", [STEER, DENY])
+def test_a_second_held_reply_ends_the_turn(server, tmp_path, decision):
+    server.decision = decision
+    out = run(server, tmp_path, hook("Stop", last_assistant_message="x", stop_hook_active=True))
+    assert out["continue"] is False and out["stopReason"] and "acme" not in out["stopReason"]
+
+
+def test_a_held_reply_sends_claude_back(server, tmp_path):
     server.decision = STEER
     assert run(server, tmp_path, hook("Stop", last_assistant_message="x")) == {"decision": "block", "reason": "Run the tests first."}
-    assert run(server, tmp_path, hook("Stop", last_assistant_message="x", stop_hook_active=True)) is None
 
 
 def test_identical_events_in_separate_processes_are_separate_steps(server, tmp_path):
@@ -119,6 +135,15 @@ def test_a_sensor_reads_events_earlier_processes_saw(server, tmp_path):
     for _ in range(3):
         run(server, tmp_path, hook("PreToolUse"), sensors)
     assert seen == [0, 1, 2]
+
+
+def test_only_the_events_a_sensor_can_read_are_kept(server, tmp_path):
+    sensors = SensorRegistry(history=2)
+    sensors.add("repeats", lambda event, history: bool(history), on="tool_call")
+    for _ in range(5):
+        run(server, tmp_path, hook("PreToolUse"), sensors)
+    with sqlite3.connect(tmp_path / "s1.db") as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone() == (2,)
 
 
 def test_events_are_kept_on_disk_only_when_a_sensor_reads_history(server, tmp_path):

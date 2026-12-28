@@ -9,11 +9,14 @@ import json
 import re
 import sqlite3
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from vijil_dome.frv.client import DomeNormsClient
 from vijil_dome.frv.errors import ApiError, DomeNormsError
@@ -22,8 +25,10 @@ from vijil_dome.frv.sensors import SensorRegistry, load_sensors
 
 Hook = dict[str, Any]
 _SESSION_ID = re.compile(r"[A-Za-z0-9._-]{1,100}")
+CHECK_SECONDS = 7.0  # for everything one hook does, so Claude Code never has to stop it halfway
+_REQUEST_SECONDS = 2.0
 _LOCK_WAIT_SECONDS = 4.0
-_OUTAGE = "Your company's policy check could not be reached, so this was not sent to Claude. Try again shortly; if it keeps happening, tell your IT team."
+_OUTAGE = "Your company's policy check could not be reached, so this was held back. Try again shortly; if it keeps happening, tell your IT team."
 _BLOCK = 2  # the exit code on which Claude Code blocks and shows stderr
 
 
@@ -57,7 +62,7 @@ def answer(hook: Hook, verdict: Verdict) -> Hook | None:
     if name == "PostToolUseFailure":
         return _output(name, additionalContext=verdict.message)
     if name == "Stop" and hook.get("stop_hook_active"):
-        return None
+        return {"continue": False, "stopReason": _for_the_user(verdict)}
     return {"decision": "block", "reason": _for_the_user(verdict) if name == "UserPromptSubmit" else verdict.message}
 
 
@@ -100,8 +105,9 @@ class SessionFile:
         rows = self.db.execute("SELECT event FROM events ORDER BY n DESC LIMIT ?", (limit,)).fetchall()
         return [Event(json.loads(row[0])) for row in reversed(rows)]
 
-    def remember(self, event: Event) -> None:
+    def remember(self, event: Event, limit: int) -> None:
         self.db.execute("INSERT INTO events (event) VALUES (?)", (json.dumps(event),))
+        self.db.execute("DELETE FROM events WHERE n <= (SELECT max(n) FROM events) - ?", (limit,))
 
 
 def check(client: DomeNormsClient, state_dir: Path, hook: Hook) -> Hook | None:
@@ -111,7 +117,7 @@ def check(client: DomeNormsClient, state_dir: Path, hook: Hook) -> Hook | None:
     with SessionFile.locked(state_dir, hook["session_id"]) as saved:
         verdict = _decide(client, saved, hook["session_id"], event)
         if client.sensors.reads_history:
-            saved.remember(event)
+            saved.remember(event, client.sensors.history)
     return answer(hook, verdict)
 
 
@@ -129,7 +135,18 @@ def _decide(client: DomeNormsClient, saved: SessionFile, session_id: str, event:
         return client.resume_session(f"{session_id}.{saved.restarts}", history).check(event)
 
 
+def _http(server: str, deadline: float) -> httpx.Client:
+    def limit(request: httpx.Request) -> None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise httpx.ConnectTimeout("no time left for this hook", request=request)
+        request.extensions["timeout"] = httpx.Timeout(min(_REQUEST_SECONDS, left)).as_dict()
+
+    return httpx.Client(base_url=server.rstrip("/"), event_hooks={"request": [limit]})
+
+
 def main(argv: list[str] | None = None) -> int:
+    deadline = time.monotonic() + CHECK_SECONDS
     ap = argparse.ArgumentParser(prog="python -m vijil_dome.frv.claude_code", description="Check one Claude Code hook event against a policy.")
     ap.add_argument("--server", required=True, help="the Dome server's URL")
     ap.add_argument("--agent", required=True, help="the agent ID the policy is assigned to")
@@ -140,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     sensors = load_sensors(args.sensors, args.facts, registry=SensorRegistry())
     hook = json.load(sys.stdin)
-    with DomeNormsClient(args.server, args.agent, sensors, fail_mode=args.unreachable, timeout=2.0, retries=0) as client:
+    with DomeNormsClient(args.server, args.agent, sensors, fail_mode=args.unreachable, retries=0, http_client=_http(args.server, deadline)) as client:
         try:
             reply = check(client, args.state, hook)
         except DomeNormsError as exc:

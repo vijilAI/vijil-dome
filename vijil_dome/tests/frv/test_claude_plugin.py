@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from vijil_dome.frv import SensorRegistry, claude_plugin, load_sensors
+from vijil_dome.frv.claude_code import CHECK_SECONDS
 from vijil_dome.frv.pin import pin_sensors
 
 SECRET_RULE = "G (pushes -> X tested)"
@@ -30,7 +31,7 @@ def run(tmp_path: Path, inputs: tuple[Path, Path], **changes: str) -> tuple[int,
     options = {
         "policy": str(inputs[0]), "sensors": str(inputs[1]), "server": "http://127.0.0.1:9", "agent": "claude-code", "source": "acme/tools",
         "company": "Acme", "name": "acme-policy", "marketplace": "acme-tools", "version": "1.0.0", "display-name": "Acme policy",
-        "description": "Checks pushes.", "unreachable": "block", **changes,
+        "description": "Checks pushes.", "unreachable": "block", "python": "/usr/bin/python3", **changes,
     }
     out = tmp_path / "out"
     return claude_plugin.main([str(out), *(f"--{name}={value}" for name, value in options.items())]), out
@@ -75,11 +76,22 @@ def test_the_plugin_runs_without_the_sdk_installed(tmp_path, inputs):
     assert json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny", done.stderr
 
 
+def test_every_hook_starts_the_admins_python_and_has_time_to_finish(tmp_path, inputs):
+    _, out = run(tmp_path, inputs)
+    hooks = [entry["hooks"][0] for entries in read(out / "plugins/acme-policy/hooks/hooks.json")["hooks"].values() for entry in entries]
+    assert {hook["command"] for hook in hooks} == {"/usr/bin/python3"}
+    assert min(hook["timeout"] for hook in hooks) > CHECK_SECONDS
+
+
+def test_a_python_that_depends_on_the_folder_is_refused(tmp_path, inputs):
+    assert run(tmp_path, inputs, python="bin/python3")[0] == 2
+
+
 def test_an_old_python_is_named_as_the_problem(tmp_path, inputs):
     _, out = run(tmp_path, inputs)
-    script = f"import runpy, sys; sys.version_info = (3, 9); runpy.run_path({str(out / 'plugins/acme-policy/runtime/run.py')!r})"
+    script = f"import runpy, sys; sys.version_info = (3, 10); runpy.run_path({str(out / 'plugins/acme-policy/runtime/run.py')!r})"
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=20, check=False)
-    assert done.returncode == 1 and "3.10 or later" in done.stderr
+    assert done.returncode == 1 and "3.11 or later" in done.stderr
 
 
 @pytest.mark.parametrize(("unreachable", "on_failure"), [("block", "block"), ("allow", "continue")])
