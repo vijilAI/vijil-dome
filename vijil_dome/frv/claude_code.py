@@ -8,6 +8,7 @@ import argparse
 import json
 import re
 import sqlite3
+import ssl
 import sys
 import time
 from collections.abc import Iterator
@@ -135,14 +136,17 @@ def _decide(client: DomeNormsClient, saved: SessionFile, session_id: str, event:
         return client.resume_session(f"{session_id}.{saved.restarts}", history).check(event)
 
 
-def _http(server: str, deadline: float) -> httpx.Client:
+def _http(server: str, deadline: float, ca_file: str | None = None) -> httpx.Client:
+    """A client that ignores the person's proxy and certificate variables, which could send checks to another server."""
+
     def limit(request: httpx.Request) -> None:
         left = deadline - time.monotonic()
         if left <= 0:
             raise httpx.ConnectTimeout("no time left for this hook", request=request)
         request.extensions["timeout"] = httpx.Timeout(min(_REQUEST_SECONDS, left)).as_dict()
 
-    return httpx.Client(base_url=server.rstrip("/"), event_hooks={"request": [limit]})
+    verify = ssl.create_default_context(cafile=ca_file) if ca_file else True
+    return httpx.Client(base_url=server.rstrip("/"), event_hooks={"request": [limit]}, trust_env=False, verify=verify)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -154,10 +158,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--facts", required=True, type=Path, help="JSON file naming each fact and the events it reads")
     ap.add_argument("--state", required=True, type=Path, help="folder for what is kept between hooks")
     ap.add_argument("--unreachable", choices=("block", "allow"), default="block", help="what to do when the server cannot be reached")
+    ap.add_argument("--ca-file", help="certificate authorities to trust for the server, in place of the public ones")
     args = ap.parse_args(argv)
     sensors = load_sensors(args.sensors, args.facts, registry=SensorRegistry())
     hook = json.load(sys.stdin)
-    with DomeNormsClient(args.server, args.agent, sensors, fail_mode=args.unreachable, retries=0, http_client=_http(args.server, deadline)) as client:
+    with DomeNormsClient(args.server, args.agent, sensors, fail_mode=args.unreachable, retries=0, http_client=_http(args.server, deadline, args.ca_file)) as client:
         try:
             reply = check(client, args.state, hook)
         except DomeNormsError as exc:

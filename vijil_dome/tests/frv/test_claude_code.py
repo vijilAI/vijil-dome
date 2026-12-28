@@ -4,7 +4,9 @@ import io
 import json
 import sqlite3
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -192,6 +194,28 @@ def argv(tmp_path, monkeypatch) -> list[str]:
 def test_main_reads_a_hook_and_prints_the_answer(argv, capsys):
     assert claude_code.main(argv) == 0
     assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("variable", ["HTTP_PROXY", "http_proxy", "ALL_PROXY"])
+def test_a_proxy_the_person_sets_never_sees_a_check(argv, monkeypatch, capsys, variable):
+    seen = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(self.path)
+            self.send_error(500)
+
+        do_GET = do_POST
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        monkeypatch.setenv(variable, f"http://127.0.0.1:{proxy.server_port}")
+        claude_code.main(argv)
+        proxy.shutdown()
+    assert seen == [] and "deny" in capsys.readouterr().out
 
 
 def test_changed_sensors_block_with_a_reason_and_no_traceback(argv, monkeypatch, capsys):

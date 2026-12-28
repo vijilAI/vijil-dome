@@ -230,6 +230,10 @@ A held-back call is not sent, and the model gets an error result whose text is t
 
 `python -m vijil_dome.frv.claude_plugin` builds a Claude Code plugin that checks every prompt, tool call, result and reply of a company's Claude Code against a published policy, and the managed settings with which an admin requires it. It holds the hook runner (`vijil_dome.frv.claude_code`), the sensors and the names of the facts; the rules stay on the server. It needs Python 3.11 or later on each machine, at the path given with `--python`, and Claude Code 2.1.295 or later.
 
+- **Sensors** must be plain functions that import only Python's standard library. The generator refuses others.
+- **Network:** checks go straight to the server. Proxy and certificate variables on the machine are ignored, since a person could use them to send checks elsewhere. If the server's certificate is not from a public authority, give its path with `--ca-file`.
+- **Limit:** earlier events and session restarts are kept in the person's own folder. Someone who edits those files can change what a sensor that reads `history` reports, or start a new session on the server.
+
 ## Errors
 
 `ServerUnavailable` (after retries), `ApiError` (`.code`, `.status`; e.g. `session_ended`),

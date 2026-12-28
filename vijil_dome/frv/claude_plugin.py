@@ -5,9 +5,12 @@ The plugin holds the hook runner, the policy's sensors and the names of its fact
 from __future__ import annotations
 
 import argparse
+import ast
+import inspect
 import json
 import re
 import shutil
+import sys
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path, PureWindowsPath
@@ -16,7 +19,7 @@ from typing import Any
 import yaml
 
 from vijil_dome.frv.pin import PinError, pin_sensors
-from vijil_dome.frv.sensors import SensorRegistry, load_sensors
+from vijil_dome.frv.sensors import Sensor, SensorRegistry, load_sensors
 
 HOOKS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop")
 _HOOK_SECONDS = 10  # more than claude_code.CHECK_SECONDS, plus the time Python takes to start
@@ -77,10 +80,17 @@ class Target:
     agent: str
     unreachable: str
     python: str
+    ca_file: str | None = None
 
     def __post_init__(self) -> None:
-        if self.python != "python3" and not (Path(self.python).is_absolute() or PureWindowsPath(self.python).is_absolute()):
+        if self.python != "python3" and not _is_absolute(self.python):
             raise PluginError(f"{self.python!r} is neither an absolute path nor python3")
+        if self.ca_file and not _is_absolute(self.ca_file):
+            raise PluginError(f"{self.ca_file!r} is not an absolute path")
+
+
+def _is_absolute(path: str) -> bool:
+    return Path(path).is_absolute() or PureWindowsPath(path).is_absolute()
 
 
 def build(out: Path, policy: Path, sensors: Path, labels: Labels, target: Target, source: str) -> Path:
@@ -130,13 +140,35 @@ def _facts(policy: Path, sensors: Path) -> list[dict[str, Any]]:
     unpinned = [ap["name"] for ap in aps if not ap.get("sensor_digest")]
     if unpinned:
         raise PluginError(f"the policy has no sensor digest for {', '.join(unpinned)}: publish it with sensor digests, or pin a local copy with vijil_dome.frv.pin")
+    registry = load_sensors(sensors, policy, registry=SensorRegistry())
+    for ap in aps:
+        if ap["name"] in registry:
+            _refuse_what_laptops_cannot_run(registry[ap["name"]], sensors / f"{ap['name']}.py")
     try:
-        pinned = pin_sensors(policy, load_sensors(sensors, policy, registry=SensorRegistry()), write=False)
+        pinned = pin_sensors(policy, registry, write=False)
     except PinError as exc:
         raise PluginError(str(exc)) from exc
     if pinned.changed:
         raise PluginError(f"these sensors are not the ones the policy was signed with, so the server would refuse them: {', '.join(pinned.changed)}")
     return [{"name": ap["name"], "target": ap["target"]} for ap in aps]
+
+
+def _refuse_what_laptops_cannot_run(sensor: Sensor, file: Path) -> None:
+    if inspect.iscoroutinefunction(sensor.fn):
+        raise PluginError(f"{file.name} is async, which the plugin cannot run: write it as a plain function")
+    missing = sorted(_imports(file) - sys.stdlib_module_names)
+    if missing:
+        raise PluginError(f"{file.name} imports {', '.join(missing)}, which laptops may not have: use only Python's standard library")
+
+
+def _imports(file: Path) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(file.read_bytes())):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.add("." * node.level + (node.module or "").split(".")[0])
+    return names
 
 
 def _marketplace(labels: Labels) -> dict[str, Any]:
@@ -162,6 +194,8 @@ def _hook(target: Target) -> dict[str, Any]:
         "--state": "${CLAUDE_PLUGIN_DATA}/sessions",
         "--unreachable": target.unreachable,
     }
+    if target.ca_file:
+        options["--ca-file"] = target.ca_file
     args = ["-I", f"{root}/runtime/run.py", *(part for option in options.items() for part in option)]
     return {"type": "command", "command": target.python, "args": args, "timeout": _HOOK_SECONDS, "onFailure": _ON_CRASH[target.unreachable]}
 
@@ -223,11 +257,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--category", default="security")
     ap.add_argument("--tag", action="append", dest="tags", help="repeat for more than one")
     ap.add_argument("--python", required=True, help="Python 3.11 or later on laptops: an absolute path only administrators can change, or python3 to take the first one on each person's PATH, which they can replace")
+    ap.add_argument("--ca-file", help="absolute path on laptops of the certificate authorities to trust for the server, if it does not use a public one")
     ap.add_argument("--unreachable", choices=("block", "allow"), required=True, help="what Claude Code does when the server cannot be reached")
     args = ap.parse_args(argv)
     try:
         labels = Labels(args.name, args.marketplace, args.company, args.version, args.display_name, args.description, args.category, tuple(args.tags or ("policy",)))
-        plugin = build(args.out, args.policy, args.sensors, labels, Target(args.server, args.agent, args.unreachable, args.python), args.source)
+        plugin = build(args.out, args.policy, args.sensors, labels, Target(args.server, args.agent, args.unreachable, args.python, args.ca_file), args.source)
     except PluginError as exc:
         print(exc)
         return 2

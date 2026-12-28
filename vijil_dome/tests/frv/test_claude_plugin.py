@@ -87,6 +87,28 @@ def test_a_python_that_depends_on_the_folder_is_refused(tmp_path, inputs):
     assert run(tmp_path, inputs, python="bin/python3")[0] == 2
 
 
+def test_a_private_certificate_authority_reaches_the_runner(tmp_path, inputs):
+    _, out = run(tmp_path, inputs, **{"ca-file": "/etc/acme/ca.pem"})
+    args = read(out / "plugins/acme-policy/hooks/hooks.json")["hooks"]["Stop"][0]["hooks"][0]["args"]
+    assert args[args.index("--ca-file") + 1] == "/etc/acme/ca.pem"
+
+
+@pytest.mark.parametrize(
+    ("source", "problem"),
+    [
+        ("async def pushes(event):\n    return True\n", "async"),
+        ("import yaml\ndef pushes(event):\n    return True\n", "yaml"),
+        ("def pushes(event):\n    from httpx import get\n    return True\n", "httpx"),
+    ],
+)
+def test_a_sensor_that_laptops_cannot_run_is_refused(tmp_path, inputs, capsys, source, problem):
+    policy, sensors = inputs
+    (sensors / "pushes.py").write_text(source)
+    pin_sensors(policy, load_sensors(sensors, policy, registry=SensorRegistry()))
+    code, out = run(tmp_path, inputs)
+    assert code == 2 and problem in capsys.readouterr().out and not out.exists()
+
+
 def test_an_old_python_is_named_as_the_problem(tmp_path, inputs):
     _, out = run(tmp_path, inputs)
     script = f"import runpy, sys; sys.version_info = (3, 10); runpy.run_path({str(out / 'plugins/acme-policy/runtime/run.py')!r})"
