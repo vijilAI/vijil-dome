@@ -117,11 +117,12 @@ def build(out: Path, policy: Path, sensors: Path, labels: Labels, target: Target
 
 
 def managed_settings(labels: Labels, source: str) -> dict[str, Any]:
-    """The settings an admin deploys: they install the plugin, keep it on, make a scripted run wait for it, and refuse a Claude Code too old to enforce it."""
+    """The settings an admin deploys: they install the plugin, keep it on, make a scripted run wait for it, and refuse what could get around it: a Claude Code too old to enforce it, and people's own hooks."""
     return {
         "extraKnownMarketplaces": {labels.marketplace: {"source": _source(source), "autoUpdate": True}},
         "enabledPlugins": {labels.plugin_id: True},
         "requiredMinimumVersion": _FIRST_VERSION_WITH_ON_FAILURE,
+        "allowManagedHooksOnly": True,
         "env": {"CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1"},
     }
 

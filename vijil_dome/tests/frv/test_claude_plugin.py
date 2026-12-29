@@ -89,6 +89,11 @@ def test_a_claude_code_that_ignores_crashed_checks_is_refused(tmp_path, inputs):
     assert read(out / "rollout/managed-settings.json")["requiredMinimumVersion"] == "2.1.295"
 
 
+def test_a_persons_own_hook_cannot_rewrite_an_approved_command(tmp_path, inputs):
+    _, out = run(tmp_path, inputs)
+    assert read(out / "rollout/managed-settings.json")["allowManagedHooksOnly"] is True
+
+
 def test_the_admin_chooses_how_far_sensors_look_back(tmp_path, inputs):
     _, out = run(tmp_path, inputs, history="1000")
     args = read(out / "plugins/acme-policy/hooks/hooks.json")["hooks"]["Stop"][0]["hooks"][0]["args"]
