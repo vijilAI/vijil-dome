@@ -197,6 +197,14 @@ def test_a_fact_without_a_target_reads_every_event(tmp_path, inputs):
     assert read(out / "plugins/acme-policy/policy/facts.json")["aps"][0]["target"] == list(EVENT_KINDS)
 
 
+def test_a_fact_no_hook_can_read_is_named_as_the_problem(tmp_path, inputs, capsys):
+    policy = read(inputs[0])
+    policy["aps"][0]["target"] = ["llm_output"]
+    inputs[0].write_text(json.dumps(policy))
+    code, out = run(tmp_path, inputs)
+    assert code == 2 and "pushes would never be checked" in capsys.readouterr().out and not out.exists()
+
+
 def test_sensors_the_server_would_refuse_are_not_shipped(tmp_path, inputs, capsys):
     (inputs[1] / "pushes.py").write_text("def pushes(event):\n    return False\n")
     code, out = run(tmp_path, inputs)

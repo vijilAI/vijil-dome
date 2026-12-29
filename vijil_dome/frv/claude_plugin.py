@@ -22,6 +22,7 @@ from vijil_dome.frv.sensors import Sensor, SensorRegistry, load_sensors, policy_
 
 HOOKS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop")
 _HOOK_SECONDS = CHECK_SECONDS + 3
+_CHECKED_EVENTS = {"user_input", "tool_call", "tool_result", "final_response"}
 _ON_CRASH = {"block": "block", "allow": "continue"}
 _RUNNER_MODULES = ("__init__", "checkpoints", "claude_code", "client", "errors", "fingerprint", "models", "sensors", "session", "transport")
 _RUNNER_LIBRARIES = ("httpx", "typing_extensions")
@@ -147,6 +148,10 @@ def _facts(policy: Path, sensors: Path) -> list[dict[str, Any]]:
     unpinned = [ap["name"] for ap in aps if not ap.get("sensor_digest")]
     if unpinned:
         raise PluginError(f"the policy has no sensor digest for {', '.join(unpinned)}: publish it with sensor digests, or pin a local copy with vijil_dome.frv.pin")
+    targets = policy_targets(policy)
+    unread = [name for name, target in targets.items() if _CHECKED_EVENTS.isdisjoint(target)]
+    if unread:
+        raise PluginError(f"{', '.join(unread)} would never be checked, since Claude Code has no hook for its events: target at least one of {', '.join(sorted(_CHECKED_EVENTS))}")
     registry = load_sensors(sensors, policy, registry=SensorRegistry())
     for ap in aps:
         if ap["name"] in registry:
@@ -157,7 +162,7 @@ def _facts(policy: Path, sensors: Path) -> list[dict[str, Any]]:
         raise PluginError(str(exc)) from exc
     if pinned.changed:
         raise PluginError(f"these sensors are not the ones the policy was signed with, so the server would refuse them: {', '.join(pinned.changed)}")
-    return [{"name": name, "target": target} for name, target in policy_targets(policy).items()]
+    return [{"name": name, "target": target} for name, target in targets.items()]
 
 
 def _refuse_what_laptops_cannot_run(sensor: Sensor, file: Path) -> None:
