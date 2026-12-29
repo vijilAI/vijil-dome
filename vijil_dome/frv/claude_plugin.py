@@ -16,13 +16,14 @@ from typing import Any
 
 import yaml
 
-from vijil_dome.frv.claude_code import CHECK_SECONDS
+from vijil_dome.frv.claude_code import CHECK_SECONDS, HISTORY, positive
 from vijil_dome.frv.pin import PinError, pin_sensors
 from vijil_dome.frv.sensors import Sensor, SensorRegistry, load_sensors, policy_targets
 
 HOOKS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop")
 _HOOK_SECONDS = CHECK_SECONDS + 3
 _CHECKED_EVENTS = {"user_input", "tool_call", "tool_result", "final_response"}
+_FIRST_VERSION_WITH_ON_FAILURE = "2.1.295"  # an older Claude Code runs the action when a hook crashes
 _ON_CRASH = {"block": "block", "allow": "continue"}
 _RUNNER_MODULES = ("__init__", "checkpoints", "claude_code", "client", "errors", "fingerprint", "models", "sensors", "session", "transport")
 _RUNNER_LIBRARIES = ("httpx", "typing_extensions")
@@ -81,6 +82,7 @@ class Target:
     unreachable: str
     python: str
     ca_file: str | None = None
+    history: int = HISTORY
 
     def __post_init__(self) -> None:
         if self.python != "python3" and not _is_absolute(self.python):
@@ -115,10 +117,11 @@ def build(out: Path, policy: Path, sensors: Path, labels: Labels, target: Target
 
 
 def managed_settings(labels: Labels, source: str) -> dict[str, Any]:
-    """The settings an admin deploys: they install the plugin, keep it on, and make a scripted run wait for it."""
+    """The settings an admin deploys: they install the plugin, keep it on, make a scripted run wait for it, and refuse a Claude Code too old to enforce it."""
     return {
         "extraKnownMarketplaces": {labels.marketplace: {"source": _source(source), "autoUpdate": True}},
         "enabledPlugins": {labels.plugin_id: True},
+        "requiredMinimumVersion": _FIRST_VERSION_WITH_ON_FAILURE,
         "env": {"CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1"},
     }
 
@@ -209,6 +212,7 @@ def _hook(target: Target) -> dict[str, Any]:
         "--facts": f"{root}/policy/facts.json",
         "--state": "${CLAUDE_PLUGIN_DATA}/sessions",
         "--unreachable": target.unreachable,
+        "--history": str(target.history),
     }
     if target.ca_file:
         options["--ca-file"] = target.ca_file
@@ -280,10 +284,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--python", required=True, help="Python 3.11 or later on laptops: an absolute path only administrators can change, or python3 to take the first one on each person's PATH, which they can replace")
     ap.add_argument("--ca-file", help="absolute path on laptops of the certificate authorities to trust for the server, if it does not use a public one")
     ap.add_argument("--unreachable", choices=("block", "allow"), required=True, help="what Claude Code does when the server cannot be reached")
+    ap.add_argument("--history", type=positive, default=HISTORY, help="how many earlier events of a session a sensor can read; raise it if one must look back further")
     args = ap.parse_args(argv)
     try:
         labels = Labels(args.name, args.marketplace, args.company, args.version, args.display_name, args.description, args.category, tuple(args.tags or ("policy",)))
-        plugin = build(args.out, args.policy, args.sensors, labels, Target(args.server, args.agent, args.unreachable, args.python, args.ca_file), args.source)
+        plugin = build(args.out, args.policy, args.sensors, labels, Target(args.server, args.agent, args.unreachable, args.python, args.ca_file, args.history), args.source)
     except PluginError as exc:
         print(exc)
         return 2

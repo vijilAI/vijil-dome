@@ -228,6 +228,21 @@ def test_main_reads_a_hook_and_prints_the_answer(argv, capsys):
     assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
+def test_a_sensor_looks_back_as_far_as_it_was_told(argv, tmp_path, monkeypatch):
+    seen = tmp_path / "seen"
+    (tmp_path / "sensors/runs_ls.py").write_text(f"def runs_ls(event, history):\n    open({str(seen)!r}, 'a').write(f'{{len(history)}} ')\n    return True\n")
+    for _ in range(5):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(hook("PreToolUse"))))
+        claude_code.main([*argv, "--history=3"])
+    assert seen.read_text().split() == ["0", "1", "2", "3", "3"]
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "many"])
+def test_a_history_that_holds_nothing_is_refused(argv, bad):
+    with pytest.raises(SystemExit):
+        claude_code.main([*argv, f"--history={bad}"])
+
+
 @pytest.mark.parametrize("variable", ["HTTP_PROXY", "http_proxy", "ALL_PROXY"])
 def test_a_proxy_the_person_sets_never_sees_a_check(argv, monkeypatch, capsys, variable):
     seen = []

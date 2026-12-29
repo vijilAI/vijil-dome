@@ -29,6 +29,7 @@ _REQUEST_SECONDS = 2.0
 _LOCK_WAIT_SECONDS = 4.0
 _KEEP_SECONDS = 24 * 3600  # by then the server has ended an idle session
 _OUTAGE = "Your company's policy check could not be reached, so this was held back. Try again shortly; if it keeps happening, tell your IT team."
+HISTORY = 200
 _BLOCK = 2  # the exit code on which Claude Code blocks and shows stderr
 
 
@@ -169,6 +170,13 @@ def _http(server: str, deadline: float, ca_file: str | None = None) -> httpx.Cli
     return httpx.Client(base_url=server.rstrip("/"), event_hooks={"request": [limit]}, trust_env=False, verify=verify)
 
 
+def positive(text: str) -> int:
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{text} is not 1 or more")
+    return number
+
+
 def main(argv: list[str] | None = None) -> int:
     deadline = time.monotonic() + CHECK_SECONDS
     ap = argparse.ArgumentParser(prog="python -m vijil_dome.frv.claude_code", description="Check one Claude Code hook event against a policy.")
@@ -179,9 +187,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state", required=True, type=Path, help="folder for what is kept between hooks")
     ap.add_argument("--unreachable", choices=("block", "allow"), default="block", help="what to do when the server cannot be reached")
     ap.add_argument("--ca-file", help="certificate authorities to trust for the server, in place of the public ones")
+    ap.add_argument("--history", type=positive, default=HISTORY, help="how many earlier events a sensor can read")
     args = ap.parse_args(argv)
     with redirect_stdout(sys.stderr):  # Claude Code reads stdout as the answer, so a sensor must not print there
-        sensors = load_sensors(args.sensors, args.facts, registry=SensorRegistry())
+        sensors = load_sensors(args.sensors, args.facts, registry=SensorRegistry(args.history))
         hook = json.load(sys.stdin)
         with DomeNormsClient(args.server, args.agent, sensors, fail_mode=args.unreachable, retries=0, http_client=_http(args.server, deadline, args.ca_file)) as client:
             try:

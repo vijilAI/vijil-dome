@@ -84,6 +84,17 @@ def test_every_hook_starts_the_admins_python_and_has_time_to_finish(tmp_path, in
     assert min(hook["timeout"] for hook in hooks) > CHECK_SECONDS
 
 
+def test_a_claude_code_that_ignores_crashed_checks_is_refused(tmp_path, inputs):
+    _, out = run(tmp_path, inputs)
+    assert read(out / "rollout/managed-settings.json")["requiredMinimumVersion"] == "2.1.295"
+
+
+def test_the_admin_chooses_how_far_sensors_look_back(tmp_path, inputs):
+    _, out = run(tmp_path, inputs, history="1000")
+    args = read(out / "plugins/acme-policy/hooks/hooks.json")["hooks"]["Stop"][0]["hooks"][0]["args"]
+    assert args[args.index("--history") + 1] == "1000"
+
+
 def test_a_python_that_depends_on_the_folder_is_refused(tmp_path, inputs):
     assert run(tmp_path, inputs, python="bin/python3")[0] == 2
 
