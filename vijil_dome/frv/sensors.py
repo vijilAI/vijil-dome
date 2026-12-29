@@ -85,6 +85,10 @@ class SensorRegistry:
         return sorted(self._sensors)
 
     @property
+    def reads_history(self) -> bool:
+        return any(s.takes_history for s in self._sensors.values())
+
+    @property
     def fingerprints(self) -> dict[str, str]:
         """The fingerprint of each sensor that has one, by AP name. Computed the first time they are asked for, after the
         sensors' modules have finished loading, so helpers defined below a sensor are included."""

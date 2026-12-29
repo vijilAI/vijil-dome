@@ -152,6 +152,14 @@ class Session(_Base):
         self._started = True
         return self
 
+    def resume(self, history: Iterable[Event] = ()) -> Session:
+        """Start the session, or join it at its current step, which the server does not say when a live one is started again."""
+        for event in history:
+            self._remember(event)
+        self.start()
+        self._delivery_unknown = True
+        return self
+
     def end(self) -> Ended:
         """End the session and return every norm's final verdict. Ending twice returns the same verdicts."""
         if self.ended is None:

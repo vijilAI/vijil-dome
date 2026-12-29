@@ -70,9 +70,15 @@ class DomeNormsClient:
     def start_session(self, session_id: str | None = None) -> Session:
         """Start a session (a fresh ID if none is given). Raises ``MissingSensors`` if the policy reads APs
         no registered sensor covers."""
-        s = Session(self._t, self.agent_id, session_id or new_session_id(), self.sensors,
-                    fail_mode=self.fail_mode, enabled=self.enabled, observers=self._observers)
-        return s.start()
+        return self._session(session_id or new_session_id()).start()
+
+    def resume_session(self, session_id: str, history: Iterable[Event] = ()) -> Session:
+        """Continue a session another process started, with the earlier events its sensors read; starts it if it is new."""
+        return self._session(session_id).resume(history)
+
+    def _session(self, session_id: str) -> Session:
+        return Session(self._t, self.agent_id, session_id, self.sensors,
+                       fail_mode=self.fail_mode, enabled=self.enabled, observers=self._observers)
 
     def check_once(self, event: Event | dict[str, Any]) -> Verdict:
         """Check one event in a throwaway session. Only useful for stateless norms; use a session."""
