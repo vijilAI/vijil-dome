@@ -9,6 +9,7 @@ import pytest
 
 from vijil_dome.frv import SensorRegistry, claude_plugin, load_sensors
 from vijil_dome.frv.claude_code import CHECK_SECONDS
+from vijil_dome.frv.models import EVENT_KINDS
 from vijil_dome.frv.pin import pin_sensors
 
 SECRET_RULE = "G (pushes -> X tested)"
@@ -184,6 +185,16 @@ def test_a_fact_without_a_python_sensor_is_named_as_the_problem(tmp_path, inputs
     code, out = run(tmp_path, inputs)
     said = capsys.readouterr().out
     assert code == 2 and "needle cannot be checked on laptops" in said and "pushes" not in said and not out.exists()
+
+
+def test_a_fact_without_a_target_reads_every_event(tmp_path, inputs):
+    policy = read(inputs[0])
+    del policy["aps"][0]["target"]
+    inputs[0].write_text(json.dumps(policy))
+    pin_sensors(inputs[0], load_sensors(inputs[1], inputs[0], registry=SensorRegistry()))
+    code, out = run(tmp_path, inputs)
+    assert code == 0
+    assert read(out / "plugins/acme-policy/policy/facts.json")["aps"][0]["target"] == list(EVENT_KINDS)
 
 
 def test_sensors_the_server_would_refuse_are_not_shipped(tmp_path, inputs, capsys):
