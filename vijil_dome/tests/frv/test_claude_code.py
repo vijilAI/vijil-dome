@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -12,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from vijil_dome.frv import DomeNormsClient, SensorMismatch, SensorRegistry, claude_code
+from vijil_dome.frv import ApiError, DomeNormsClient, SensorMismatch, SensorRegistry, claude_code
 from vijil_dome.frv.session import FailMode
 
 
@@ -125,6 +126,17 @@ def test_a_held_reply_sends_claude_back(server, tmp_path):
     assert run(server, tmp_path, hook("Stop", last_assistant_message="x")) == {"decision": "block", "reason": "Run the tests first."}
 
 
+def test_a_denied_reply_does_not_give_claude_the_rules_name(server, tmp_path):
+    server.decision = DENY
+    out = run(server, tmp_path, hook("Stop", last_assistant_message="x"))
+    assert out["decision"] == "block" and out["reason"] and "acme" not in out["reason"]
+
+
+def test_a_denied_result_tells_claude_which_rule_it_broke(server, tmp_path):
+    server.decision = DENY
+    assert "acme/r1" in run(server, tmp_path, hook("PostToolUse", tool_response={}))["reason"]
+
+
 def test_identical_events_in_separate_processes_are_separate_steps(server, tmp_path):
     for _ in range(3):
         run(server, tmp_path, hook("PreToolUse"))
@@ -161,6 +173,26 @@ def test_a_session_the_server_dropped_starts_again(server, tmp_path, why):
     assert run(server, tmp_path, hook("PreToolUse")) is None
     run(server, tmp_path, hook("PreToolUse"))
     assert len(server.sessions["s1.1"]) == 2
+
+
+def test_a_session_recovers_after_a_new_start_was_refused(server, tmp_path):
+    run(server, tmp_path, hook("PreToolUse"))
+    server.ended |= {"s1.0", "s1.1"}
+    with pytest.raises(ApiError):
+        run(server, tmp_path, hook("PreToolUse"))
+    assert run(server, tmp_path, hook("PreToolUse")) is None
+    assert len(server.sessions["s1.2"]) == 1
+
+
+def test_files_of_sessions_unused_for_a_day_are_deleted(server, tmp_path):
+    for session in ("old", "resumed", "recent"):
+        run(server, tmp_path, hook("PreToolUse", session=session))
+    (tmp_path / "old.db-journal").touch()
+    long_ago = time.time() - claude_code._KEEP_SECONDS - 60
+    for name in ("old.db", "old.db-journal", "resumed.db"):
+        os.utime(tmp_path / name, (long_ago, long_ago))
+    run(server, tmp_path, hook("PreToolUse", session="resumed"))
+    assert {f.name for f in tmp_path.iterdir()} == {"resumed.db", "recent.db"}
 
 
 @pytest.mark.parametrize(("fail_mode", "blocked"), [("block", True), ("allow", False)])
@@ -226,10 +258,25 @@ def test_what_a_sensor_prints_stays_out_of_the_answer(argv, tmp_path, capsys):
     assert "loading" in err and "checking" in err
 
 
-def test_changed_sensors_block_with_a_reason_and_no_traceback(argv, monkeypatch, capsys):
+@pytest.fixture
+def refused(monkeypatch) -> None:
     def refuse(*_):
         raise SensorMismatch(["runs_ls"])
 
     monkeypatch.setattr(claude_code, "check", refuse)
+
+
+@pytest.mark.usefixtures("refused")
+@pytest.mark.parametrize("event", [hook("PreToolUse"), hook("Stop")])
+def test_changed_sensors_block_with_a_reason_and_no_traceback(argv, monkeypatch, capsys, event):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
     assert claude_code.main(argv) == 2
     assert "runs_ls" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("refused")
+def test_a_refused_check_sends_claude_back_only_once(argv, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(hook("Stop", stop_hook_active=True))))
+    assert claude_code.main(argv) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["continue"] is False and "runs_ls" in out["stopReason"]

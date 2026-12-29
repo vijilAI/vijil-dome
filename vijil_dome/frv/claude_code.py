@@ -1,6 +1,4 @@
-"""Claude Code hooks: read one hook event on stdin, check it on the Dome server, print the answer Claude Code expects.
-
-Start it with ``python -I``: without it, Python also imports from the user's project, which could then replace this module."""
+"""Claude Code hooks: read one hook event on stdin, check it on the Dome server, print the answer Claude Code expects."""
 
 from __future__ import annotations
 
@@ -12,7 +10,7 @@ import ssl
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,9 +24,10 @@ from vijil_dome.frv.sensors import SensorRegistry, load_sensors
 
 Hook = dict[str, Any]
 _SESSION_ID = re.compile(r"[A-Za-z0-9._-]{1,100}")
-CHECK_SECONDS = 7.0  # for everything one hook does, so Claude Code never has to stop it halfway
+CHECK_SECONDS = 7  # for everything one hook does, so Claude Code never has to stop it halfway
 _REQUEST_SECONDS = 2.0
 _LOCK_WAIT_SECONDS = 4.0
+_KEEP_SECONDS = 24 * 3600  # by then the server has ended an idle session
 _OUTAGE = "Your company's policy check could not be reached, so this was held back. Try again shortly; if it keeps happening, tell your IT team."
 _BLOCK = 2  # the exit code on which Claude Code blocks and shows stderr
 
@@ -62,9 +61,17 @@ def answer(hook: Hook, verdict: Verdict) -> Hook | None:
         return _output(name, permissionDecision="deny", permissionDecisionReason=verdict.message)
     if name == "PostToolUseFailure":
         return _output(name, additionalContext=verdict.message)
-    if name == "Stop" and hook.get("stop_hook_active"):
-        return {"continue": False, "stopReason": _for_the_user(verdict)}
-    return {"decision": "block", "reason": _for_the_user(verdict) if name == "UserPromptSubmit" else verdict.message}
+    if _already_sent_back(hook):
+        return _end_turn(_for_the_user(verdict))
+    return {"decision": "block", "reason": verdict.message if name == "PostToolUse" else _for_the_user(verdict)}
+
+
+def _already_sent_back(hook: Hook) -> bool:
+    return hook["hook_event_name"] == "Stop" and bool(hook.get("stop_hook_active"))
+
+
+def _end_turn(reason: str) -> Hook:
+    return {"continue": False, "stopReason": reason}
 
 
 def _for_the_user(verdict: Verdict) -> str:
@@ -88,12 +95,17 @@ class SessionFile:
         if not _SESSION_ID.fullmatch(session_id):
             raise ValueError("the hook's session_id is not one Claude Code sends")
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with closing(sqlite3.connect(state_dir / f"{session_id}.db", timeout=_LOCK_WAIT_SECONDS, isolation_level=None)) as db:
+        file = state_dir / f"{session_id}.db"
+        file.touch()
+        _delete_unused(state_dir)
+        with closing(sqlite3.connect(file, timeout=_LOCK_WAIT_SECONDS, isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS events (n INTEGER PRIMARY KEY, event TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS expired (n INTEGER PRIMARY KEY)")
-            yield cls(db)
-            db.execute("COMMIT")
+            try:
+                yield cls(db)
+            finally:
+                db.execute("COMMIT")
 
     @property
     def restarts(self) -> int:
@@ -109,6 +121,14 @@ class SessionFile:
     def remember(self, event: Event, limit: int) -> None:
         self.db.execute("INSERT INTO events (event) VALUES (?)", (json.dumps(event),))
         self.db.execute("DELETE FROM events WHERE n <= (SELECT max(n) FROM events) - ?", (limit,))
+
+
+def _delete_unused(state_dir: Path) -> None:
+    oldest = time.time() - _KEEP_SECONDS
+    for file in state_dir.glob("*.db*"):
+        with suppress(OSError):  # another hook deleted it first, or Windows has it open
+            if file.stat().st_mtime < oldest:
+                file.unlink()
 
 
 def check(client: DomeNormsClient, state_dir: Path, hook: Hook) -> Hook | None:
@@ -167,8 +187,11 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 reply = check(client, args.state, hook)
             except DomeNormsError as exc:
-                print(f"Vijil Dome refused to check this: {exc}", file=sys.stderr)
-                return _BLOCK
+                refusal = f"Vijil Dome refused to check this: {exc}"
+                if not _already_sent_back(hook):
+                    print(refusal, file=sys.stderr)
+                    return _BLOCK
+                reply = _end_turn(refusal)
     if reply is not None:
         print(json.dumps(reply))
     return 0

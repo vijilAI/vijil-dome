@@ -1,6 +1,4 @@
-"""Build the plugin that makes a company's Claude Code follow a policy: a marketplace folder plus the managed settings that require it.
-
-The plugin holds the hook runner, the policy's sensors and the names of its facts. The rules stay on the Dome server."""
+"""Build the plugin that makes a company's Claude Code follow a policy: a marketplace folder plus the managed settings that require it."""
 
 from __future__ import annotations
 
@@ -18,11 +16,12 @@ from typing import Any
 
 import yaml
 
+from vijil_dome.frv.claude_code import CHECK_SECONDS
 from vijil_dome.frv.pin import PinError, pin_sensors
 from vijil_dome.frv.sensors import Sensor, SensorRegistry, load_sensors
 
 HOOKS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop")
-_HOOK_SECONDS = 10  # more than claude_code.CHECK_SECONDS, plus the time Python takes to start
+_HOOK_SECONDS = CHECK_SECONDS + 3
 _ON_CRASH = {"block": "block", "allow": "continue"}
 _RUNNER_MODULES = ("__init__", "checkpoints", "claude_code", "client", "errors", "fingerprint", "models", "sensors", "session", "transport")
 _RUNNER_LIBRARIES = ("httpx", "typing_extensions")
@@ -94,21 +93,23 @@ def _is_absolute(path: str) -> bool:
 
 
 def build(out: Path, policy: Path, sensors: Path, labels: Labels, target: Target, source: str) -> Path:
-    """Write the marketplace to ``out`` and return the plugin's folder. A released version is never overwritten."""
+    """Add the plugin to the marketplace in ``out`` and return its folder. A released version is never overwritten."""
     plugin = out / "plugins" / labels.name
     if _released_version(plugin) == labels.version:
         raise PluginError(f"{labels.name} {labels.version} already exists: laptops update only when the version changes, so give a new --version")
+    listing, settings = out / ".claude-plugin" / "marketplace.json", out / "rollout" / "managed-settings.json"
+    marketplace = _marketplace(labels, _read_json(listing))
     facts = _facts(policy, sensors)
     shutil.rmtree(plugin, ignore_errors=True)
-    _write_json(out / ".claude-plugin" / "marketplace.json", _marketplace(labels))
-    _write_json(out / "rollout" / "managed-settings.json", managed_settings(labels, source))
-    _write_json(plugin / ".claude-plugin" / "plugin.json", _manifest(labels))
     _write_json(plugin / "hooks" / "hooks.json", {"hooks": {name: [{"hooks": [_hook(target)]}] for name in HOOKS}})
     _write_json(plugin / "policy" / "facts.json", {"aps": facts})
     (plugin / "policy" / "sensors").mkdir()
     for fact in facts:
         shutil.copy(sensors / f"{fact['name']}.py", plugin / "policy" / "sensors")
     _copy_runner(plugin / "runtime")
+    _write_json(listing, marketplace)
+    _write_json(settings, _keep_enabled(managed_settings(labels, source), _read_json(settings)))
+    _write_json(plugin / ".claude-plugin" / "plugin.json", _manifest(labels))  # last, so a build that failed can be repeated
     return plugin
 
 
@@ -121,6 +122,10 @@ def managed_settings(labels: Labels, source: str) -> dict[str, Any]:
     }
 
 
+def _keep_enabled(settings: dict[str, Any], earlier: dict[str, Any]) -> dict[str, Any]:
+    return {**settings, "enabledPlugins": {**earlier.get("enabledPlugins", {}), **settings["enabledPlugins"]}}
+
+
 def _source(source: str) -> dict[str, str]:
     if Path(source).is_absolute():
         return {"source": "directory", "path": source}
@@ -130,8 +135,7 @@ def _source(source: str) -> dict[str, str]:
 
 
 def _released_version(plugin: Path) -> str | None:
-    manifest = plugin / ".claude-plugin" / "plugin.json"
-    return json.loads(manifest.read_text())["version"] if manifest.exists() else None
+    return _read_json(plugin / ".claude-plugin" / "plugin.json").get("version")
 
 
 def _facts(policy: Path, sensors: Path) -> list[dict[str, Any]]:
@@ -174,9 +178,13 @@ def _imports(file: Path) -> set[str]:
     return names
 
 
-def _marketplace(labels: Labels) -> dict[str, Any]:
+def _marketplace(labels: Labels, earlier: dict[str, Any]) -> dict[str, Any]:
+    """The marketplace with this plugin added or replaced, and its other plugins kept."""
+    if earlier and earlier["name"] != labels.marketplace:
+        raise PluginError(f"this folder holds the marketplace {earlier['name']}: use --marketplace {earlier['name']}, or another folder")
+    others = [plugin for plugin in earlier.get("plugins", []) if plugin["name"] != labels.name]
     entry = {**_shown(labels), "source": f"./plugins/{labels.name}", "category": labels.category, "tags": list(labels.tags)}
-    return {"name": labels.marketplace, "description": f"Claude Code plugins from {labels.owner}", "owner": {"name": labels.owner}, "plugins": [entry]}
+    return {"name": labels.marketplace, "description": f"Claude Code plugins from {labels.owner}", "owner": {"name": labels.owner}, **earlier, "plugins": [*others, entry]}
 
 
 def _manifest(labels: Labels) -> dict[str, Any]:
@@ -199,6 +207,7 @@ def _hook(target: Target) -> dict[str, Any]:
     }
     if target.ca_file:
         options["--ca-file"] = target.ca_file
+    # -I: without it, Python also imports from the person's project, which could then replace the runner
     args = ["-I", f"{root}/runtime/run.py", *(part for option in options.items() for part in option)]
     return {"type": "command", "command": target.python, "args": args, "timeout": _HOOK_SECONDS, "onFailure": _ON_CRASH[target.unreachable]}
 
@@ -238,6 +247,10 @@ def _copy_library(library: metadata.Distribution, lib: Path) -> None:
         shutil.copy(str(library.locate_file(file)), lib / file)
 
 
+def _read_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
 def _write_json(path: Path, content: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(content, indent=2) + "\n")
@@ -245,7 +258,7 @@ def _write_json(path: Path, content: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m vijil_dome.frv.claude_plugin", description="Build a Claude Code plugin that enforces a published policy.")
-    ap.add_argument("out", type=Path, help="the marketplace repository's folder; an older version there is replaced")
+    ap.add_argument("out", type=Path, help="the marketplace repository's folder; an older version of this plugin is replaced, other plugins are kept")
     ap.add_argument("--policy", required=True, type=Path, help="the published policy.yaml, with sensor digests")
     ap.add_argument("--sensors", required=True, type=Path, help="folder with one <fact>.py per fact; the files are run")
     ap.add_argument("--server", required=True, help="the Dome server's URL, as laptops reach it")

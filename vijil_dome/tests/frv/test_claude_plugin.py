@@ -143,6 +143,31 @@ def test_a_released_version_is_not_rebuilt_but_a_new_one_replaces_it(tmp_path, i
     assert (code, read(out / "plugins/acme-policy/.claude-plugin/plugin.json")["version"]) == (0, "1.1.0")
 
 
+def test_a_second_plugin_joins_the_first(tmp_path, inputs):
+    run(tmp_path, inputs)
+    _, out = run(tmp_path, inputs, name="acme-data")
+    run(tmp_path, inputs, name="acme-data", version="1.1.0")
+    market, settings = read(out / ".claude-plugin/marketplace.json"), read(out / "rollout/managed-settings.json")
+    assert [plugin["name"] for plugin in market["plugins"]] == ["acme-policy", "acme-data"]
+    assert settings["enabledPlugins"] == {"acme-policy@acme-tools": True, "acme-data@acme-tools": True}
+
+
+def test_another_marketplaces_folder_is_left_alone(tmp_path, inputs, capsys):
+    _, out = run(tmp_path, inputs)
+    before = {f: f.read_bytes() for f in out.rglob("*") if f.is_file()}
+    assert run(tmp_path, inputs, marketplace="acme-other", version="1.1.0")[0] == 2
+    assert "acme-tools" in capsys.readouterr().out
+    assert before == {f: f.read_bytes() for f in out.rglob("*") if f.is_file()}
+
+
+def test_a_build_that_failed_can_be_repeated(tmp_path, inputs, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(claude_plugin, "_copy_library", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            run(tmp_path, inputs)
+    assert run(tmp_path, inputs)[0] == 0
+
+
 def test_a_policy_published_without_digests_is_named_as_the_problem(tmp_path, inputs, capsys):
     policy = read(inputs[0])
     del policy["aps"][0]["sensor_digest"]

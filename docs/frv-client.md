@@ -232,6 +232,8 @@ A held-back call is not sent, and the model gets an error result whose text is t
 
 - **Sensors** must be plain functions that import only Python's standard library. The generator refuses others.
 - **Network:** checks go straight to the server. Proxy and certificate variables on the machine are ignored, since a person could use them to send checks elsewhere. If the server's certificate is not from a public authority, give its path with `--ca-file`.
+- **Kept on the machine:** when a sensor reads `history`, the last prompts, tool inputs and results it can read stay in the person's own folder. The next check deletes files of sessions unused for a day.
+- **More than one plugin:** building another `--name` into the same folder adds it to the marketplace and the settings. To retire a plugin, remove it from both.
 - **Limit:** earlier events and session restarts are kept in the person's own folder. Someone who edits those files can change what a sensor that reads `history` reports, or start a new session on the server.
 
 ## Errors
