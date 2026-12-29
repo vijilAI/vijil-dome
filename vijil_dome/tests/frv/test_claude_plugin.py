@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from vijil_dome.frv import SensorRegistry, claude_plugin, load_sensors
+from vijil_dome.frv import SensorRegistry, claude_plugin, hook_bundle, load_sensors
 from vijil_dome.frv.claude_code import CHECK_SECONDS
 from vijil_dome.frv.models import EVENT_KINDS
 from vijil_dome.frv.pin import pin_sensors
@@ -64,7 +64,7 @@ def test_nothing_of_the_policy_but_fact_names_and_their_events_ships(tmp_path, i
 def test_the_plugin_ships_only_the_runners_part_of_the_sdk(tmp_path, inputs):
     _, out = run(tmp_path, inputs)
     package = out / "plugins/acme-policy/runtime/lib/vijil_dome"
-    assert {f.stem for f in package.rglob("*.py")} == set(claude_plugin._RUNNER_MODULES)
+    assert {f.stem for f in package.rglob("*.py")} == set(hook_bundle._RUNNER_MODULES)
 
 
 def test_the_plugin_runs_without_the_sdk_installed(tmp_path, inputs):
@@ -179,7 +179,7 @@ def test_another_marketplaces_folder_is_left_alone(tmp_path, inputs, capsys):
 
 def test_a_build_that_failed_can_be_repeated(tmp_path, inputs, monkeypatch):
     with monkeypatch.context() as patch:
-        patch.setattr(claude_plugin, "_copy_library", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+        patch.setattr(hook_bundle, "_copy_library", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
         with pytest.raises(OSError, match="disk full"):
             run(tmp_path, inputs)
     assert run(tmp_path, inputs)[0] == 0

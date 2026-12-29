@@ -30,7 +30,7 @@ _LOCK_WAIT_SECONDS = 4.0
 _KEEP_SECONDS = 24 * 3600  # by then the server has ended an idle session
 _OUTAGE = "Your company's policy check could not be reached, so this was held back. Try again shortly; if it keeps happening, tell your IT team."
 HISTORY = 200
-_BLOCK = 2  # the exit code on which Claude Code blocks and shows stderr
+BLOCK = 2  # the exit code on which a coding agent blocks and reads the reason from stderr
 
 
 def event_of(hook: Hook) -> Event | None:
@@ -177,9 +177,14 @@ def positive(text: str) -> int:
     return number
 
 
-def main(argv: list[str] | None = None) -> int:
+class Refused(Exception):
+    """The server refused to check this event, so it must not go through."""
+
+
+def answer_stdin(argv: list[str] | None = None) -> Hook | None:
+    """Check the hook event on stdin and return what to answer. Raises ``Refused``."""
     deadline = time.monotonic() + CHECK_SECONDS
-    ap = argparse.ArgumentParser(prog="python -m vijil_dome.frv.claude_code", description="Check one Claude Code hook event against a policy.")
+    ap = argparse.ArgumentParser(description="Check one hook event of a coding agent against a policy.")
     ap.add_argument("--server", required=True, help="the Dome server's URL")
     ap.add_argument("--agent", required=True, help="the agent ID the policy is assigned to")
     ap.add_argument("--sensors", required=True, type=Path, help="folder with one <fact>.py per fact")
@@ -189,18 +194,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ca-file", help="certificate authorities to trust for the server, in place of the public ones")
     ap.add_argument("--history", type=positive, default=HISTORY, help="how many earlier events a sensor can read")
     args = ap.parse_args(argv)
+    sensors = load_sensors(args.sensors, args.facts, registry=SensorRegistry(args.history))
+    hook = json.load(sys.stdin)
+    with DomeNormsClient(args.server, args.agent, sensors, fail_mode=args.unreachable, retries=0, http_client=_http(args.server, deadline, args.ca_file)) as client:
+        try:
+            return check(client, args.state.expanduser(), hook)
+        except DomeNormsError as exc:
+            refusal = f"Vijil Dome refused to check this: {exc}"
+            if _already_sent_back(hook):
+                return _end_turn(refusal)
+            raise Refused(refusal) from exc
+
+
+def main(argv: list[str] | None = None) -> int:
     with redirect_stdout(sys.stderr):  # Claude Code reads stdout as the answer, so a sensor must not print there
-        sensors = load_sensors(args.sensors, args.facts, registry=SensorRegistry(args.history))
-        hook = json.load(sys.stdin)
-        with DomeNormsClient(args.server, args.agent, sensors, fail_mode=args.unreachable, retries=0, http_client=_http(args.server, deadline, args.ca_file)) as client:
-            try:
-                reply = check(client, args.state, hook)
-            except DomeNormsError as exc:
-                refusal = f"Vijil Dome refused to check this: {exc}"
-                if not _already_sent_back(hook):
-                    print(refusal, file=sys.stderr)
-                    return _BLOCK
-                reply = _end_turn(refusal)
+        try:
+            reply = answer_stdin(argv)
+        except Refused as exc:
+            print(exc, file=sys.stderr)
+            return BLOCK
     if reply is not None:
         print(json.dumps(reply))
     return 0
