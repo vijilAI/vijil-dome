@@ -11,7 +11,7 @@ import pytest
 
 from vijil_dome.frv import SensorMismatch, SensorRegistry, claude_code, codex, codex_policy, load_sensors
 from vijil_dome.frv.claude_code import CHECK_SECONDS
-from vijil_dome.frv.models import Verdict
+from vijil_dome.frv.models import Steer, Verdict
 from vijil_dome.frv.pin import pin_sensors
 
 DENY = Verdict("deny", decided_by=({"norm": "acme/r1"},))
@@ -64,6 +64,13 @@ def answer(monkeypatch, capsys, event: dict, outcome: Verdict | Exception) -> tu
 def test_a_block_is_exit_code_2_with_only_the_reason(monkeypatch, capsys, event, outcome):
     code, out, err = answer(monkeypatch, capsys, event, outcome)
     assert (code, out) == (2, "") and err.strip() and "sensor\n" not in err
+
+
+@pytest.mark.parametrize("event", [hook("PreToolUse"), hook("PostToolUse", tool_response="hi\n"), hook("UserPromptSubmit", prompt="x"), hook("Stop", stop_hook_active=False)])
+@pytest.mark.parametrize("steer", [None, Steer(""), Steer(" \n")])
+def test_a_steer_without_a_message_still_blocks(monkeypatch, capsys, event, steer):
+    code, out, err = answer(monkeypatch, capsys, event, Verdict("steer", steer=steer))
+    assert (code, out) == (2, "") and err.strip()
 
 
 @pytest.mark.parametrize("outcome", [DENY, SensorMismatch(["pushes"])])

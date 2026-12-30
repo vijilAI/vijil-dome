@@ -11,9 +11,11 @@ from vijil_dome.frv.claude_code import BLOCK, Hook, Refused, answer_stdin
 
 
 def _why_blocked(reply: Hook) -> str | None:
-    if reply.get("decision") == "block":
-        return reply["reason"]
-    return reply.get("hookSpecificOutput", {}).get("permissionDecisionReason")
+    output = reply.get("hookSpecificOutput", {})
+    if reply.get("decision") != "block" and output.get("permissionDecision") != "deny":
+        return None
+    reason = reply.get("reason") or output.get("permissionDecisionReason") or ""
+    return reason if reason.strip() else "Blocked by policy."  # Codex ignores exit code 2 without a reason
 
 
 def main(argv: list[str] | None = None) -> int:
