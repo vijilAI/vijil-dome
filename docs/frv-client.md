@@ -243,7 +243,7 @@ A held-back call is not sent, and the model gets an error result whose text is t
 
 - **Sensors:** a shell command's `result` is its output as text, with no exit code, so a failed command must be recognised from what it printed. A file edit is one `apply_patch` call with the patch in `args["command"]`.
 - **Other hooks:** only managed hooks run. A person's own hook could otherwise rewrite a command after it was checked.
-- **Limits:** hosted tools such as web search, and tasks in the cloud, send no hooks. Codex starts hooks through the person's shell, so someone who edits its startup files can stop them. What is kept between events is in the person's `~/.vijil-dome`.
+- **Limits:** hosted tools such as web search, and tasks in the cloud, send no hooks. Codex starts hooks through the person's shell, so someone who edits its startup files can stop them. If the check of a final reply crashes, the reply goes out unchecked even with `--unreachable block`, since Codex would otherwise send the model back without end; prompts and tool calls are still blocked. What is kept between events is in the person's `~/.vijil-dome`.
 
 ## Errors
 
