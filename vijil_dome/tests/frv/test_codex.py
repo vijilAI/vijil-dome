@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import tomllib
+from importlib import metadata
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,14 @@ def test_the_command_runs_from_a_shell_without_the_sdk_installed(tmp_path, input
     done = subprocess.run(["/bin/sh", "-c", f"echo welcome; {command}"], input=event, env={"HOME": str(tmp_path)}, capture_output=True, text=True, timeout=20, check=False)
     assert done.returncode == 2 and "could not be reached" in done.stderr and "checking" not in done.stderr
     assert [f.name for f in (tmp_path / ".vijil-dome/acme-policy").iterdir()] == ["s1.db"]
+
+
+def test_a_library_that_cannot_be_copied_stops_the_build(tmp_path, inputs, monkeypatch, capsys):
+    files = metadata.Distribution.files.fget
+    monkeypatch.setattr(metadata.Distribution, "files", property(lambda self: None if self.metadata["Name"] == "idna" else files(self)))
+    code, out = build(tmp_path, inputs)
+    assert code == 2 and "idna was installed without a list of its files" in capsys.readouterr().out
+    assert not out.exists()
 
 
 def test_the_admin_chooses_how_far_sensors_look_back(tmp_path, inputs):

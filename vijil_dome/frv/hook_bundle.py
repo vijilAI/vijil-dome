@@ -62,11 +62,12 @@ def _is_absolute(path: str) -> bool:
 
 def write_bundle(folder: Path, facts: list[dict[str, Any]], sensors: Path, runner: str) -> None:
     """Write ``policy/`` and ``runtime/`` to ``folder``; ``runner`` is the module that answers this agent's hooks."""
+    libraries = _with_requirements(_RUNNER_LIBRARIES)
     (folder / "policy" / "sensors").mkdir(parents=True)
     write_json(folder / "policy" / "facts.json", {"aps": facts})
     for fact in facts:
         shutil.copy(sensors / f"{fact['name']}.py", folder / "policy" / "sensors")
-    _copy_runner(folder / "runtime", runner)
+    _copy_runner(folder / "runtime", runner, libraries)
 
 
 def hook_args(target: Target, root: str, state: str) -> list[str]:
@@ -129,13 +130,13 @@ def _imports(file: Path) -> set[str]:
     return names
 
 
-def _copy_runner(runtime: Path, runner: str) -> None:
+def _copy_runner(runtime: Path, runner: str, libraries: list[metadata.Distribution]) -> None:
     package = runtime / "lib" / "vijil_dome"
     (package / "frv").mkdir(parents=True)
     (package / "__init__.py").touch()
     for module in {*_RUNNER_MODULES, runner}:
         shutil.copy(Path(__file__).parent / f"{module}.py", package / "frv")
-    for library in _with_requirements(_RUNNER_LIBRARIES):
+    for library in libraries:
         _copy_library(library, runtime / "lib")
     (runtime / "run.py").write_text(_RUN.format(runner=runner))
 
@@ -152,6 +153,8 @@ def _with_requirements(names: tuple[str, ...]) -> list[metadata.Distribution]:
             found[name] = metadata.distribution(name)
         except metadata.PackageNotFoundError:
             continue
+        if not found[name].files:
+            raise BundleError(f"{name} was installed without a list of its files, so it cannot be copied: run this in a virtual environment where pip installed vijil-dome")
         waiting += [re.split(r"[^\w.-]", line, maxsplit=1)[0] for line in found[name].requires or [] if "extra ==" not in line]
     return list(found.values())
 
