@@ -237,6 +237,14 @@ A held-back call is not sent, and the model gets an error result whose text is t
 - **More than one plugin:** building another `--name` into the same folder adds it to the marketplace and the settings. To retire a plugin, remove it from both.
 - **Limit:** earlier events and session restarts are kept in the person's own folder. Someone who edits those files can change what a sensor that reads `history` reports, or start a new session on the server.
 
+## Codex
+
+`python -m vijil_dome.frv.codex_policy` does the same for OpenAI Codex. It builds a folder for each machine and the `requirements.toml` whose managed hooks run it, since Codex cannot require a plugin. It needs Python 3.11 or later, macOS or Linux, and Codex 0.173.0 or later: older versions let an action through when a check crashes.
+
+- **Sensors:** a shell command's `result` is its output as text, with no exit code, so a failed command must be recognised from what it printed. A file edit is one `apply_patch` call with the patch in `args["command"]`.
+- **Other hooks:** only managed hooks run. A person's own hook could otherwise rewrite a command after it was checked.
+- **Limits:** hosted tools such as web search, and tasks in the cloud, send no hooks. Codex starts hooks through the person's shell, so someone who edits its startup files can stop them. If the check of a final reply crashes, the reply goes out unchecked even with `--unreachable block`, since Codex would otherwise send the model back without end; prompts and tool calls are still blocked. What is kept between events is in the person's `~/.vijil-dome`.
+
 ## Errors
 
 `ServerUnavailable` (after retries), `ApiError` (`.code`, `.status`; e.g. `session_ended`),
