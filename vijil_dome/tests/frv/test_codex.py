@@ -5,7 +5,6 @@ import json
 import subprocess
 import sys
 import tomllib
-from importlib import metadata
 from pathlib import Path
 
 import pytest
@@ -116,8 +115,10 @@ def test_the_command_runs_from_a_shell_without_the_sdk_installed(tmp_path, input
 
 
 def test_a_library_that_cannot_be_copied_stops_the_build(tmp_path, inputs, monkeypatch, capsys):
-    files = metadata.Distribution.files.fget
-    monkeypatch.setattr(metadata.Distribution, "files", property(lambda self: None if self.metadata["Name"] == "idna" else files(self)))
+    unlisted = tmp_path / "site-packages" / "idna-3.10.dist-info"
+    unlisted.mkdir(parents=True)
+    (unlisted / "METADATA").write_text("Metadata-Version: 2.1\nName: idna\nVersion: 3.10\n")
+    monkeypatch.syspath_prepend(unlisted.parent)
     code, out = build(tmp_path, inputs)
     assert code == 2 and "idna was installed without a list of its files" in capsys.readouterr().out
     assert not out.exists()
