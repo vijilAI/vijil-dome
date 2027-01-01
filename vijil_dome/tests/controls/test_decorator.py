@@ -494,7 +494,10 @@ class TestMethodDecoration:
                     name="regex", config={"pattern": ".*"}
                 ),
             ),
-            action=ControlAction(decision="deny", message="self leaked"),
+            # fail_open so that only a resolved "input.self" can deny.
+            action=ControlAction(
+                decision="deny", message="self leaked", on_error="fail_open",
+            ),
         )
         engine = ControlEngine([ctrl])
 
