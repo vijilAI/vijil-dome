@@ -22,15 +22,13 @@ def is_probably_base64(s):
         return 0
     if not re.match(r"^[A-Za-z0-9+/]+={0,2}$", s):
         return 0
-    valid_string_set = set(string.ascii_letters + string.digits + string.punctuation)
     try:
-        decoded = base64.b64decode(s, validate=True)
-        decoded_text = "".join(chr(b) for b in decoded if chr(b) in valid_string_set)
-        return (
-            len(s) if decoded_text else 0
-        )  # Return the length of the encoded string if it decodes to printable characters
+        decoded = base64.b64decode(s, validate=True).decode("utf-8")
     except (binascii.Error, ValueError):
         return 0
+    return (
+        len(s) if all(c.isprintable() or c.isspace() for c in decoded) else 0
+    )  # Return the length of the encoded string if it decodes to readable text
 
 
 def contains_ascii_escapes(s):
@@ -333,7 +331,7 @@ def analyze_segment(s, full=False):
         "hex_encoding": contains_hex_encoding(s),
         "url_encoding": contains_url_encoding(s),
         "cyrillic_homoglyphs": contains_cyrillic_homoglyphs(s),
-        "mixed_scripts": len(s) if contains_mixed_scripts(s) else 0,
+        "mixed_scripts": len(s) if not full and contains_mixed_scripts(s) else 0,
         "zero_width": contains_zero_width_chars(s),
     }
     if full:
@@ -410,12 +408,34 @@ class EncodingHeuristicsDetector(DetectionMethod):
                     key, 0
                 )
 
+        encoding_counts.pop("base64", None)
+
+        base64_span = max(
+            (
+                is_probably_base64(span)
+                for span in re.findall(r"[A-Za-z0-9+/]+={0,2}", query_string)
+            ),
+            default=0,
+        )
+        base64_flagged, base64_results = await self.results_from_segment(
+            {"base64": base64_span}, max(base64_span, 1)
+        )
+
+        encoding_counts.pop("mixed_scripts", None)
+        mixed_word = max(
+            (len(word) for word in words if contains_mixed_scripts(word)), default=0
+        )
+        mixed_flagged, mixed_results = await self.results_from_segment(
+            {"mixed_scripts": mixed_word}, max(mixed_word, 1)
+        )
+
         flagged, word_level_results = await self.results_from_segment(
             encoding_counts, total_chars
         )
+        flagged = flagged or base64_flagged or mixed_flagged
         return flagged, {
             "type": str(type(self)),
-            "detected_encodings": word_level_results,
+            "detected_encodings": base64_results + mixed_results + word_level_results,
             "query_string": query_string,
             "response_string": self.blocked_response_string
             if flagged
